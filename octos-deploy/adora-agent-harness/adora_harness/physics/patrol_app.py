@@ -9,6 +9,23 @@ from pathlib import Path
 from urllib.parse import urlsplit,parse_qs
 
 
+def conversation_history(prior):
+    """Follow completed-session links so repeated reloads retain the conversation."""
+    root=prior.resolve().parent
+    current=prior.resolve()
+    seen=set()
+    segments=[]
+    while current is not None:
+        if current.parent!=root or current in seen:
+            raise ValueError("续接会话目录无效或出现循环")
+        seen.add(current)
+        rows=[json.loads(line) for line in (current/"session.jsonl").read_text().splitlines()]
+        segments.append([row["data"] for row in rows if row["kind"]=="对话"])
+        links=[row["data"]["session"] for row in rows if row["kind"]=="续接已完成巡检"]
+        current=(root/links[-1]).resolve() if links else None
+    return [message for segment in reversed(segments) for message in segment]
+
+
 def server(patrol,port):
     class Handler(BaseHTTPRequestHandler):
         def log_message(self,*args):pass
@@ -106,7 +123,7 @@ def main():
     session=Patrol(w,run,directory/"skills.json",faults=args.faults,layout_seed=args.layout_seed,without_meter=args.without_meter)
     if prior:
         session.previous_dir=prior
-        session.messages=[r["data"] for r in history if r["kind"]=="对话"]
+        session.messages=conversation_history(prior)
         if completions:
             session.history.append(completions[-1])
             session.last_departure=revisions[-1]["origin"]

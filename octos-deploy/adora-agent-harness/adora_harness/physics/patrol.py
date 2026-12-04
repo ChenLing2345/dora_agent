@@ -22,6 +22,7 @@ from .vision_skill import check_spec
 from .skill_lab import propose, calibration_frames, fit_candidate, score
 
 SYSTEM = """你是 MuJoCo 巡检车的任务编译器。用 patrol_command 函数回应中文对话。
+地点名称、别名和实际坐标见 locations。仅要求前往某操作区域时使用 visit，不擅自执行该区域的抓取或操作。
 用户查询进度、结果、位置、技能或原理时用 chat，依据输入中的实际测量回答。
 动作要求用 task，program 为新指令要求的目标，保留用户顺序；不用重复旧任务和手动添加途经导航。
 visit/photo 的 station 为 valve/meter/driver/basket/home/here。可用的读数技能自带读数及证据照片。
@@ -39,7 +40,31 @@ vision_json 填 JSON 字符串，包含 camera(chest或wrist)、roi(归一化[x0
 支持的观察条件是 valve_not_open/valve_open/valve_closed/valve_not_closed，需要同一程序中先 inspect_valve。
 根据当前公开技能表择优复用已有技能。缺少高层动作时，优先尝试组合现有技能；缺少可从相机推导的新颜色测量时，自行 define_vision 并 run=true。
 若任务需要仪表数值，内置读表已禁用且没有合适注册技能，主动提交 task 的 program=[{"skill":"learn_measurement","station":"meter"}]。这会到现场采图、编写和测试新技能。已有适用注册技能时直接提交其名字。仅查询能力时仍用 chat。其他缺少观测或验收的要求应说明具体缺口。
-恢复暂停的任务用 resume；取消当前剩余任务用 cancel。只调用一次函数，参数用 JSON。"""
+恢复暂停的任务用 resume；取消当前剩余任务用 cancel。只调用一次函数，参数用 JSON。
+优先返回 API 工具调用；若接口以普通文本返回，必须是符合 patrol_command 参数定义的完整 JSON 对象，不加解释文字。"""
+
+class CommandInterpretationError(ValueError):
+    """No executable command after bounded model-side repair."""
+
+
+def decode_command(message):
+    calls=message.get("tool_calls") or []
+    if calls:
+        if len(calls)!=1 or calls[0]["function"]["name"]!="patrol_command":
+            raise ValueError("请只调用一次 patrol_command，多个步骤放在它的 program 数组中")
+        return json.loads(calls[0]["function"]["arguments"]), "tool_call"
+    # Some compatible endpoints return the complete command as text. Validate it
+    # identically below; never extract fragments or infer executable prose here.
+    content=(message.get("content") or "").strip()
+    if content.startswith("```json\n") and content.endswith("\n```"):
+        content=content[8:-4].strip()
+    elif content.startswith("```\n") and content.endswith("\n```"):
+        content=content[4:-4].strip()
+    try:
+        return json.loads(content), "json_content"
+    except ValueError as exc:
+        raise ValueError("回复没有工具调用或完整任务 JSON；请调用 patrol_command，不要只描述计划") from exc
+
 
 class TracedKimi(VisualKimi):
     def __init__(self, world, emit):
@@ -80,17 +105,18 @@ class TracedKimi(VisualKimi):
 
     def interpret(self,context):
         messages=[{"role":"system","content":SYSTEM},{"role":"user","content":json.dumps(context,ensure_ascii=False)}]
-        for attempt in range(2):
+        for attempt in range(3):
             response=self.client.post("chat/completions",json={"model":self.model,"max_tokens":3072,
                 "reasoning_effort":"low","messages":messages,"tools":[{"type":"function","function":{
                     "name":"patrol_command","description":"编译任务、编写组合技能或回答对话","parameters":COMMAND}}],
+                # Kimi Code rejects a named tool with thinking enabled (HTTP 400).
+                # Keep auto, then normalize and validate both supported encodings.
                 "tool_choice":"auto","parallel_tool_calls":False})
             response.raise_for_status()
+            message={}
             try:
-                calls=response.json()["choices"][0]["message"].get("tool_calls") or []
-                if len(calls)!=1 or calls[0]["function"]["name"]!="patrol_command":
-                    raise ValueError("需要单个 patrol_command")
-                cmd=json.loads(calls[0]["function"]["arguments"])
+                message=response.json()["choices"][0]["message"]
+                cmd,source=decode_command(message)
                 validate(cmd,COMMAND)
                 if cmd["kind"] in ("task","define","learn_recipe"):
                     expanded=expand(cmd.get("program",[]),context["registered"],definition=cmd["kind"]=="define",disabled=context.get("disabled",()))
@@ -105,10 +131,17 @@ class TracedKimi(VisualKimi):
                 if cmd["kind"]=="define_vision":
                     validate_name(cmd.get("name",""))
                     check_spec(json.loads(cmd["vision_json"]))
+                self.emit("指令校验通过",{"source":source,"attempt":attempt+1,"command":cmd,"motion_dispatched":False})
                 return cmd
-            except (KeyError,ValueError,TypeError,SyntaxError,ValidationError) as exc:
-                if attempt:raise
-                messages.append({"role":"user","content":"修正上次函数参数："+str(exc)[:700]})
+            except (KeyError,IndexError,AttributeError,ValueError,TypeError,SyntaxError,ValidationError) as exc:
+                self.emit("指令格式修复",{"attempt":attempt+1,"error":str(exc)[:700],"retry":attempt<2,"motion_dispatched":False})
+                if attempt==2:
+                    raise CommandInterpretationError("这条指令还没有生成可执行的任务参数，自动请求 3 次后仍未通过校验。本条指令未启动动作，原话和具体原因已保存在执行记录中。") from exc
+                messages.append({"role":"user","content":json.dumps({
+                    "instruction":context["instruction"],"previous_response":message,
+                    "validation_error":str(exc)[:700],
+                    "repair":"保持原目标，只修复工具调用及参数。调用一次 patrol_command；不能仅在文字中承诺执行。"
+                },ensure_ascii=False)})
 
 class ActionHarness(Harness):
     """One already selected action, with the original prepare/execute/verify/recover graph."""
@@ -253,7 +286,7 @@ class Patrol:
         if self.disabled:capabilities["meter"]={"station":"meter","observation":"RGB-D","scale":[0,1],"test_bench":"带有独立验收的新视觉测量程序"}
         context={"instruction":text,"conversation":self.messages[-16:],"active":self.active,"paused":self.paused,
                  "goals":self.goals,"finish":self.finish,"history":self.history[-2:],
-                 "observation":asdict(self.backend.observe()),"primitives":[s for s in BASIC if s not in self.disabled],"disabled":self.disabled,"capabilities":capabilities,"registered":self.registry}
+                 "observation":asdict(self.backend.observe()),"locations":self.locations(),"primitives":[s for s in BASIC if s not in self.disabled],"disabled":self.disabled,"capabilities":capabilities,"registered":self.registry}
         cmd=self.kimi.interpret(context)
         kind=cmd["kind"]
         if kind=="cancel":
@@ -321,6 +354,15 @@ class Patrol:
                 self.event("任务修订",{"patrol":self.patrol_id,"revision":revision,"instruction":text,
                         "program":prog,"finish":self.finish,"origin":self.origin})
         self.say("Kimi",cmd["reply"])
+
+    def locations(self):
+        aliases={"valve":["阀门","阀门操作区"],"meter":["仪表","读表区域"],
+                 "driver":["螺丝刀","螺丝刀抓取区域","工具取货区"],"basket":["篮子","放置区"],
+                 "home":["本轮起点","出发点"]}
+        return [{"station":station,"aliases":aliases[station],"waypoint":point,
+                 "pose_xy_yaw":list(self.origin if station=="home" else WAYPOINTS[point]),
+                 "frame":"simulation_world","units":["m","m","rad"]}
+                for station,point in STATIONS.items()]
 
     def candidate(self,g,held):
         action=g["skill"]
