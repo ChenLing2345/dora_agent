@@ -1,0 +1,51 @@
+# SO-101 物料识别放置闭环配置（20T 部署位置 /home/HwHiAiUser/object_config.yaml）
+vlm_server: http://10.0.0.113:8789
+results_dir: ~/Pictures/object_results
+
+arm:
+  detect_pose_deg:
+    shoulder_pan: 0.0
+    shoulder_lift: -85.0
+    elbow_flex: 0.0
+    wrist_flex: 85.0
+    wrist_roll: 0.0
+    gripper: 0.0
+  # 螺丝刀手柄抓取：关闭瓶盖专用补偿，由 VLM 选择手柄中段或中点到尾段中间位置。
+  cap_width_m: 0.0
+  # The RGB-D point is on the near surface of the handle.  Advance 18 mm
+  # along the optical ray to put the pinch line through the handle centre.
+  grasp_center_offset_m: 0.018
+  # ⚠️ 命令宽度 ≠ 物理间隙（后端线性换算 + 旋转动片）：
+  # 标定：命令 10mm=刚好贴住 3cm 盖、
+  # 8mm=轻微压住、5mm=抓紧。抓取用 8mm。
+  grasp_close_width_m: 0.012
+  # 纵向补偿（正=抬高）：抓取点偏低 1~2cm（舵机下垂与眼在手上
+  # 互相抵消，主因是 VLM 选点偏下/手眼标定 Z 分量），标定值
+  # 2026-10-17 field correction: the previous pinch line was about 12 mm high.
+  z_offset_m: 0.010
+  # Close-view correction after the operator observed a rightward miss.
+  trial_refine_pixel_offset_px: [-20, 0]
+  # Operator correction: final pinch point was 20 mm behind the handle.
+  trial_grasp_world_offset_m: [0.030, 0.0, 0.0]
+  approach_clearance_m: 0.08
+  # 横向接近偏移（正值 = 画面左 = 固定片一侧）：瓶盖细、固定片天然有
+  # ~17mm 间隙，不再左偏；若闭合时瓶盖被推向固定片，往负方向（动片侧）补
+  approach_lateral_offset_m: 0.0
+  # pinch 标定物体的半径（66mm 罐 = 0.033）：不对称夹爪瞄准补偿 =
+  # 瞄准线朝动片方向退 (标定半径 − 盖半径)，让闭合后瓶盖留在原处
+  pinch_cal_radius_m: 0.033
+  lift_height_m: 0.15
+  capture_settle_s: 5.0
+
+task:
+  target_object: screwdriver
+  # Basket center confirmed by the operator during the 2026-10-17 arm-only test.
+  grasp_calibration_verified: false
+  carry_pose_verified: false
+  basket_calibration_verified: true
+  basket_pose:
+    x: 0.350831
+    y: 0.177012
+    z: 0.340000
+    rpy: [0.0, 0.0, 0.0]
+  max_attempts: 2

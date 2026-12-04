@@ -1,0 +1,57 @@
+nodes:
+  - id: result_bridge
+    path: /home/HwHiAiUser/.conda/envs/gosim/bin/python
+    args: -m valve_nodes.result_bridge
+    env:
+      PYTHONPATH: /home/HwHiAiUser/.octos/skills/adora-nano-valve-operate
+      HTTP_HOST: "127.0.0.1"
+      HTTP_PORT: "8790"
+      VALVE_PIPELINE_TIMEOUT_S: "70"
+    inputs:
+      image_meta: image_source/image_meta
+      detections: detector/detections
+      annotated_image: annotator/annotated_image
+    outputs:
+      - trigger
+
+  - id: image_source
+    path: /home/HwHiAiUser/.venvs/orbbec-cam/bin/python
+    args: -m valve_nodes.image_source
+    env:
+      PYTHONPATH: /home/HwHiAiUser/.octos/skills/adora-nano-valve-operate:/home/HwHiAiUser/octos-deploy/octos-dora-bridge/bridge
+      PYTHONPATH_OCTOS_CAMERA: /home/HwHiAiUser/octos-deploy/octos-dora-bridge/bridge
+      VALVE_CAMERA_PYTHON: /home/HwHiAiUser/.venvs/orbbec-cam/bin/python
+      OCTOS_CAMERA_COLOR_FORMAT: BGR
+      OCTOS_CAMERA_OUTPUT_COLOR_FIX: swap_rb
+      VALVE_CONFIG: /home/HwHiAiUser/.octos/skills/adora-nano-valve-operate/valve_config.json
+      VALVE_CAPTURE_DIR: /home/HwHiAiUser/Pictures/captured
+    inputs:
+      trigger: result_bridge/trigger
+    outputs:
+      - image
+      - image_meta
+
+  - id: detector
+    path: /home/HwHiAiUser/.conda/envs/gosim/bin/python
+    args: -m valve_nodes.detector
+    env:
+      PYTHONPATH: /home/HwHiAiUser/.octos/skills/adora-nano-valve-operate
+      VALVE_DETECT_TIMEOUT_S: "300"
+    inputs:
+      image: image_source/image
+      image_meta: image_source/image_meta
+    outputs:
+      - detections
+
+  - id: annotator
+    path: /home/HwHiAiUser/.conda/envs/gosim/bin/python
+    args: -m valve_nodes.annotator
+    env:
+      PYTHONPATH: /home/HwHiAiUser/.octos/skills/adora-nano-valve-operate
+      VALVE_ANNOTATED_DIR: /home/HwHiAiUser/Pictures/annotated
+    inputs:
+      image: image_source/image
+      image_meta: image_source/image_meta
+      detections: detector/detections
+    outputs:
+      - annotated_image

@@ -1,0 +1,1108 @@
+use crate::{
+    CoreNodeKindExt, DoraEvent, Event, OutputId, ProcessOperation, RunningNode,
+    log::{self, NodeLogger},
+};
+use aligned_vec::{AVec, ConstAlign};
+use crossbeam::queue::ArrayQueue;
+use dora_arrow_convert::IntoArrow;
+use dora_core::{
+    config::DataId,
+    descriptor::{ResolvedNode, ResolvedNodeExt},
+    uhlc::HLC,
+};
+use dora_message::{
+    DataflowId,
+    common::{LogLevel, LogMessage, LogMessageHelper},
+    daemon_to_coordinator::{DataMessage, NodeExitStatus, Timestamped},
+    daemon_to_node::NodeConfig,
+    descriptor::RestartPolicy,
+    id::NodeId,
+};
+use dora_node_api::{Metadata, arrow::array::ArrayData, arrow_utils::encode_arrow_ipc};
+use eyre::{ContextCompat, WrapErr};
+use process_wrap::tokio::CommandWrap;
+use std::{
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{self, AtomicBool, AtomicU32, AtomicU64},
+    },
+    time::Duration,
+};
+use tokio::{
+    fs::File,
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt},
+    sync::{mpsc, oneshot},
+};
+
+/// Encode `array` as a self-describing Arrow IPC stream into a 128-byte-aligned
+/// daemon `DataMessage`, paired with metadata carrying the `arrow-ipc` framing
+/// parameter (so the node-side receive path decodes it). Returns `None` if
+/// encoding fails (logged by the caller).
+fn ipc_log_payload(
+    array: &ArrayData,
+    clock: &dora_core::uhlc::HLC,
+) -> Option<(DataMessage, Metadata)> {
+    let ipc_bytes = encode_arrow_ipc(array)
+        .map_err(|e| tracing::warn!("failed to Arrow-IPC-encode log output: {e}"))
+        .ok()?;
+    let sample: AVec<u8, ConstAlign<128>> = AVec::from_slice(128, &ipc_bytes);
+    let mut params = dora_message::metadata::MetadataParameters::new();
+    params.insert(
+        dora_message::metadata::FRAMING.to_string(),
+        dora_message::metadata::Parameter::String(
+            dora_message::metadata::FRAMING_ARROW_IPC.to_string(),
+        ),
+    );
+    let metadata = Metadata::from_parameters(clock.new_timestamp(), params);
+    Some((DataMessage::Vec(sample), metadata))
+}
+
+#[derive(Clone, Copy)]
+enum LogStream {
+    Stdout,
+    Stderr,
+}
+
+struct LogLine {
+    content: String,
+    stream: LogStream,
+}
+
+/// Maximum length of a single log line before truncation (1 MB).
+/// Prevents a malicious or buggy node from causing heap exhaustion via
+/// a single multi-GB stdout/stderr line.
+const MAX_LOG_LINE_BYTES: usize = 1024 * 1024;
+
+/// Truncate a log line to `MAX_LOG_LINE_BYTES`, respecting UTF-8 char boundaries.
+fn truncate_log_line(content: &mut String) {
+    if content.len() > MAX_LOG_LINE_BYTES {
+        // Find the last valid UTF-8 char boundary at or before MAX_LOG_LINE_BYTES.
+        // This is equivalent to str::floor_char_boundary (stable in 1.91).
+        let mut boundary = MAX_LOG_LINE_BYTES;
+        while boundary > 0 && !content.is_char_boundary(boundary) {
+            boundary -= 1;
+        }
+        content.truncate(boundary);
+        content.push_str("... [truncated]");
+    }
+}
+
+/// Read a single log line from `reader`, buffering at most
+/// `MAX_LOG_LINE_BYTES + 1` bytes into `raw`. Returns `Ok(true)` once the
+/// stream reaches EOF (nothing more to read).
+///
+/// A plain `read_until(b'\n', ..)` is unbounded: a malicious or buggy node
+/// that writes gigabytes without a newline would grow `raw` until the daemon
+/// runs out of memory, defeating [`truncate_log_line`] (which only runs
+/// *after* the whole line is materialized). This caps the read, and if the
+/// line is longer than the cap it discards the remainder (without buffering
+/// it) so the next call starts on a fresh line. The one extra byte lets
+/// `truncate_log_line` observe that truncation happened and append its marker.
+async fn read_capped_line<R>(
+    reader: &mut tokio::io::Take<R>,
+    raw: &mut Vec<u8>,
+) -> std::io::Result<bool>
+where
+    R: tokio::io::AsyncBufRead + Unpin,
+{
+    const CAP: u64 = MAX_LOG_LINE_BYTES as u64 + 1;
+    reader.set_limit(CAP);
+    let n = reader.read_until(b'\n', raw).await?;
+    if n == 0 {
+        return Ok(true);
+    }
+    // If the cap was reached before a newline, drop the rest of this line so
+    // the daemon never buffers an unbounded amount for a single line. The
+    // remainder is skipped via the reader's own buffer (O(1) extra memory).
+    if reader.limit() == 0 && raw.last() != Some(&b'\n') {
+        reader.set_limit(u64::MAX);
+        loop {
+            let available = reader.fill_buf().await?;
+            if available.is_empty() {
+                break; // EOF mid-line
+            }
+            match available.iter().position(|&b| b == b'\n') {
+                Some(pos) => {
+                    reader.consume(pos + 1);
+                    break;
+                }
+                None => {
+                    let len = available.len();
+                    reader.consume(len);
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
+#[derive(Clone, Default)]
+struct RestartConfig {
+    max_restarts: u32,
+    restart_delay: Option<Duration>,
+    max_restart_delay: Option<Duration>,
+    restart_window: Option<Duration>,
+}
+
+#[derive(Clone)]
+pub struct PreparedNode {
+    pub(super) command: Option<clonable_command::Command>,
+    pub(super) spawn_error_msg: String,
+    pub(super) node_working_dir: PathBuf,
+    pub(super) dataflow_id: DataflowId,
+    pub(super) node: ResolvedNode,
+    pub(super) node_config: NodeConfig,
+    pub(super) clock: Arc<HLC>,
+    pub(super) daemon_tx: mpsc::Sender<Timestamped<Event>>,
+    pub(super) node_stderr_most_recent: Arc<ArrayQueue<String>>,
+    pub(super) last_activity: Arc<AtomicU64>,
+    pub(super) ft_stats: Arc<crate::FaultToleranceStats>,
+}
+
+impl PreparedNode {
+    pub fn node_id(&self) -> &NodeId {
+        &self.node.id
+    }
+
+    pub fn dynamic(&self) -> bool {
+        self.node.kind.dynamic()
+    }
+
+    pub async fn spawn(self, mut logger: NodeLogger<'static>) -> eyre::Result<RunningNode> {
+        let (op_tx, op_rx) = flume::bounded(2);
+        let (finished_tx, finished_rx) = oneshot::channel();
+        let kind = self
+            .clone()
+            .spawn_inner(&mut logger, op_rx, finished_tx)
+            .await?;
+
+        let disable_restart = Arc::new(AtomicBool::new(false));
+        let force_restart_next = Arc::new(AtomicBool::new(false));
+        let pid = Arc::new(AtomicU32::new(0));
+        let restart_count = Arc::new(AtomicU32::new(0));
+        let running_node = RunningNode {
+            process: match &kind {
+                NodeKind::Dynamic => None,
+                NodeKind::Spawned { .. } => Some(crate::ProcessHandle::new(op_tx)),
+            },
+            node_config: self.node_config.clone(),
+            restart_policy: self.restart_policy(),
+            disable_restart: disable_restart.clone(),
+            force_restart_next: force_restart_next.clone(),
+            restart_count: restart_count.clone(),
+            pid: match kind {
+                NodeKind::Dynamic => None,
+                NodeKind::Spawned { pid: new_pid } => {
+                    pid.store(new_pid, atomic::Ordering::Release);
+                    Some(pid.clone())
+                }
+            },
+            last_activity: self.last_activity.clone(),
+            health_check_timeout: self.health_check_timeout(),
+            finish_grace_secs: self.finish_grace_secs(),
+        };
+
+        tokio::spawn(self.restart_loop(
+            logger,
+            finished_rx,
+            disable_restart,
+            force_restart_next,
+            pid,
+            restart_count,
+        ));
+
+        Ok(running_node)
+    }
+
+    fn restart_policy(&self) -> RestartPolicy {
+        match &self.node.kind {
+            dora_core::descriptor::CoreNodeKind::Custom(n) => n.restart_policy,
+            dora_core::descriptor::CoreNodeKind::Runtime(_) => RestartPolicy::Never,
+        }
+    }
+
+    fn health_check_timeout(&self) -> Option<Duration> {
+        match &self.node.kind {
+            dora_core::descriptor::CoreNodeKind::Custom(n) => {
+                n.health_check_timeout.map(Duration::from_secs_f64)
+            }
+            dora_core::descriptor::CoreNodeKind::Runtime(_) => None,
+        }
+    }
+
+    fn finish_grace_secs(&self) -> Option<Duration> {
+        match &self.node.kind {
+            dora_core::descriptor::CoreNodeKind::Custom(n) => {
+                n.finish_grace_secs.map(Duration::from_secs_f64)
+            }
+            dora_core::descriptor::CoreNodeKind::Runtime(_) => None,
+        }
+    }
+
+    fn restart_config(&self) -> RestartConfig {
+        match &self.node.kind {
+            dora_core::descriptor::CoreNodeKind::Custom(n) => RestartConfig {
+                max_restarts: n.max_restarts,
+                restart_delay: n.restart_delay.map(Duration::from_secs_f64),
+                max_restart_delay: n.max_restart_delay.map(Duration::from_secs_f64),
+                restart_window: n.restart_window.map(Duration::from_secs_f64),
+            },
+            dora_core::descriptor::CoreNodeKind::Runtime(_) => RestartConfig::default(),
+        }
+    }
+
+    async fn restart_loop(
+        mut self,
+        mut logger: NodeLogger<'static>,
+        mut finished_rx: oneshot::Receiver<NodeProcessFinished>,
+        disable_restart: Arc<AtomicBool>,
+        force_restart_next: Arc<AtomicBool>,
+        pid: Arc<AtomicU32>,
+        shared_restart_count: Arc<AtomicU32>,
+    ) {
+        let config = self.restart_config();
+        let mut restart_count: u32 = 0;
+        let mut window_start = tokio::time::Instant::now();
+        let mut window_count: u32 = 0;
+
+        loop {
+            let Ok(NodeProcessFinished { exit_status }) = finished_rx.await else {
+                logger
+                    .log(
+                        LogLevel::Error,
+                        Some("daemon".into()),
+                        "failed to receive finished signal".to_string(),
+                    )
+                    .await;
+                break;
+            };
+
+            // Consume the one-shot `force_restart_next` flag set by
+            // `restart_single_node` (operator-requested `dora node
+            // restart`). When set, override `restart_policy` for this
+            // incarnation so the CLI's "re-spawns it" promise holds even
+            // for default `restart_policy: Never` nodes.
+            let force_restart = force_restart_next.swap(false, atomic::Ordering::AcqRel);
+
+            let restart = force_restart
+                || match self.restart_policy() {
+                    RestartPolicy::Always => true,
+                    RestartPolicy::OnFailure if exit_status.is_success() => false,
+                    RestartPolicy::OnFailure => true,
+                    RestartPolicy::Never => false,
+                };
+
+            let restart_disabled = disable_restart.load(atomic::Ordering::Acquire);
+            if restart && restart_disabled {
+                logger
+                    .log(
+                        LogLevel::Info,
+                        Some("daemon".into()),
+                        "not restarting node because all inputs are already closed".to_string(),
+                    )
+                    .await;
+            }
+            let restart = restart && !restart_disabled;
+            let success = exit_status.is_success();
+
+            if !success {
+                let _span = tracing::error_span!(
+                    "node_failure",
+                    node_id = %self.node.id,
+                    dataflow_id = %self.dataflow_id
+                )
+                .entered();
+                tracing::error!("node exited with error: {:?}", exit_status);
+            }
+
+            // Check restart limits before committing to restart
+            let restart = if restart {
+                // Reset window if expired
+                if let Some(window) = config.restart_window
+                    && window_start.elapsed() > window
+                {
+                    window_count = 0;
+                    window_start = tokio::time::Instant::now();
+                }
+                window_count += 1;
+
+                // Check max restarts
+                if config.max_restarts > 0 && window_count > config.max_restarts {
+                    logger
+                        .log(
+                            LogLevel::Error,
+                            Some("daemon".into()),
+                            format!("max restarts ({}) exceeded, giving up", config.max_restarts,),
+                        )
+                        .await;
+                    false
+                } else {
+                    true
+                }
+            } else {
+                false
+            };
+
+            let event = DoraEvent::SpawnedNodeResult {
+                dataflow_id: self.dataflow_id,
+                node_id: self.node.id.clone(),
+                exit_status,
+                dynamic_node: self.node.kind.dynamic(),
+                restart,
+                restart_count,
+            }
+            .into();
+            let event = Timestamped {
+                inner: event,
+                timestamp: self.clock.clone().new_timestamp(),
+            };
+            let _ = self.daemon_tx.clone().send(event).await;
+
+            if restart {
+                // Exponential backoff
+                if let Some(base_delay) = config.restart_delay {
+                    let exp = (window_count - 1).min(16); // cap exponent to avoid overflow
+                    let backoff = base_delay.mul_f64(2f64.powi(exp as i32));
+                    let backoff = config
+                        .max_restart_delay
+                        .map_or(backoff, |max| backoff.min(max));
+                    logger
+                        .log(
+                            LogLevel::Info,
+                            Some("daemon".into()),
+                            format!(
+                                "waiting {backoff:?} before restart (attempt {})",
+                                restart_count + 1,
+                            ),
+                        )
+                        .await;
+                    tokio::time::sleep(backoff).await;
+                }
+
+                // Re-check `disable_restart` before committing to a respawn. It
+                // may have flipped to `true` after the `load` at the top of this
+                // iteration: emitting the `SpawnedNodeResult` event and any
+                // backoff sleep above are `.await` points, and a concurrent
+                // `StopDataflow` (`RunningDataflow::stop_all`) sets
+                // `disable_restart` on every node. Keeping this gate inside the
+                // `restart_delay.is_some()` branch above meant that a node with
+                // the default (unset) `restart_delay` had no final check, so a
+                // stop racing an in-progress restart was ignored and the node
+                // respawned *after* the stop — an orphan process that `stop_all`
+                // has already passed over.
+                if disable_restart.load(atomic::Ordering::Acquire) {
+                    logger
+                        .log(
+                            LogLevel::Info,
+                            Some("daemon".into()),
+                            "restart cancelled: inputs closed before respawn".to_string(),
+                        )
+                        .await;
+                    break;
+                }
+
+                restart_count += 1;
+                // `node_config.restart_count` is serialized into DORA_NODE_CONFIG
+                // for the restarted child process. `shared_restart_count` is read by
+                // the daemon's metrics reporting path in lib.rs. Both must stay in sync.
+                self.node_config.restart_count = restart_count;
+                shared_restart_count.store(restart_count, atomic::Ordering::Release);
+                self.ft_stats
+                    .restarts
+                    .fetch_add(1, atomic::Ordering::Relaxed);
+
+                if success {
+                    logger
+                        .log(
+                            LogLevel::Info,
+                            Some("daemon".into()),
+                            format!(
+                                "restarting node after successful exit (attempt {restart_count})",
+                            ),
+                        )
+                        .await;
+                } else {
+                    logger
+                        .log(
+                            LogLevel::Warn,
+                            Some("daemon".into()),
+                            format!("restarting node after failure (attempt {restart_count})"),
+                        )
+                        .await;
+                }
+                // Reset the health-check clock for the new incarnation.
+                // `last_activity` is a shared `Arc` reused across restarts, so
+                // it still holds the pre-crash timestamp here; without this the
+                // watchdog (`check_node_health`) can see a stale `last_activity`
+                // and kill the freshly restarted process before it reconnects
+                // and reports any activity. Matches the initial-spawn init in
+                // `spawner.rs` (dora-rs/dora#2027).
+                self.last_activity.store(
+                    crate::node_communication::current_millis(),
+                    atomic::Ordering::Release,
+                );
+
+                // Fresh `(op_tx, op_rx)` per incarnation so any
+                // grace-kill task holding an older `op_tx` cannot
+                // reach the new process — closes the race in
+                // dora-rs/adora#152.
+                let (op_tx_new, op_rx_new) = flume::bounded(2);
+                let (finished_tx, finished_rx_new) = oneshot::channel();
+                let result = self
+                    .clone()
+                    .spawn_inner(&mut logger, op_rx_new, finished_tx)
+                    .await;
+                match result {
+                    Ok(NodeKind::Spawned { pid: new_pid }) => {
+                        finished_rx = finished_rx_new;
+                        pid.store(new_pid, atomic::Ordering::Release);
+                        // Install the new `ProcessHandle` in
+                        // `running_nodes` so subsequent stop/kill
+                        // operations target this incarnation.
+                        let handle_replaced = DoraEvent::ProcessHandleReplaced {
+                            dataflow_id: self.dataflow_id,
+                            node_id: self.node.id.clone(),
+                            new_handle: crate::ProcessHandle::new(op_tx_new),
+                        }
+                        .into();
+                        let msg = Timestamped {
+                            inner: handle_replaced,
+                            timestamp: self.clock.clone().new_timestamp(),
+                        };
+                        let _ = self.daemon_tx.clone().send(msg).await;
+                    }
+                    Ok(NodeKind::Dynamic) => {
+                        logger
+                            .log(
+                                LogLevel::Error,
+                                Some("daemon".into()),
+                                "cannot restart dynamic node".to_string(),
+                            )
+                            .await;
+                        break;
+                    }
+                    Err(err) => {
+                        logger
+                            .log(
+                                LogLevel::Error,
+                                Some("daemon".into()),
+                                format!("failed to restart node: {err:?}"),
+                            )
+                            .await;
+                        break;
+                    }
+                }
+            } else {
+                break;
+            }
+        }
+    }
+
+    async fn spawn_inner(
+        mut self,
+        logger: &mut NodeLogger<'_>,
+        op_rx: flume::Receiver<ProcessOperation>,
+        finished_tx: oneshot::Sender<NodeProcessFinished>,
+    ) -> eyre::Result<NodeKind> {
+        let mut child = match &mut self.command {
+            Some(command) => {
+                // Re-serialize DORA_NODE_CONFIG from the current
+                // node_config. The command was built once at initial
+                // spawn time with the initial config; the restart_loop
+                // updates self.node_config.restart_count between
+                // restarts but the command's baked-in env var was stale.
+                // Without this, restarted nodes always see
+                // restart_count=0 (pre-existing bug, first caught by
+                // the restart_recovers_from_failure E2E test).
+                if let Ok(config_yaml) = serde_yaml::to_string(&self.node_config) {
+                    // Clone and update the command with the new env var
+                    let mut updated_command = command.clone();
+                    updated_command = updated_command.env("DORA_NODE_CONFIG", config_yaml);
+                    *command = updated_command;
+                }
+
+                #[allow(unused_mut)]
+                let mut std_command = command.to_std();
+                logger
+                    .log(
+                        LogLevel::Info,
+                        Some("spawner".into()),
+                        format!(
+                            "spawning `{}` in `{}`",
+                            std_command.get_program().to_string_lossy(),
+                            std_command
+                                .get_current_dir()
+                                .unwrap_or(Path::new("<unknown>"))
+                                .display(),
+                        ),
+                    )
+                    .await;
+
+                #[cfg(target_os = "linux")]
+                if let Some(ref cores) = self.node.cpu_affinity {
+                    use std::os::unix::process::CommandExt;
+                    let cores = cores.clone();
+                    // SAFETY: sched_setaffinity is async-signal-safe on Linux.
+                    unsafe {
+                        std_command.pre_exec(move || {
+                            let mut set: libc::cpu_set_t = std::mem::zeroed();
+                            libc::CPU_ZERO(&mut set);
+                            const MAX_CPU: usize = std::mem::size_of::<libc::cpu_set_t>() * 8;
+                            for &core in &cores {
+                                if core >= MAX_CPU {
+                                    eprintln!("warning: cpu_affinity core {core} out of range (max {}), skipping", MAX_CPU - 1);
+                                    continue;
+                                }
+                                libc::CPU_SET(core, &mut set);
+                            }
+                            let ret = libc::sched_setaffinity(
+                                0,
+                                std::mem::size_of::<libc::cpu_set_t>(),
+                                &set,
+                            );
+                            if ret != 0 {
+                                eprintln!(
+                                    "warning: sched_setaffinity failed: {}",
+                                    std::io::Error::last_os_error()
+                                );
+                            }
+                            Ok(())
+                        });
+                    }
+                }
+
+                let mut command = CommandWrap::from(tokio::process::Command::from(std_command));
+
+                #[cfg(unix)]
+                {
+                    // Set the process group to 0 to ensure that the spawned process does not exit immediately on CTRL-C
+                    // command.process_group(0);
+
+                    command.wrap(process_wrap::tokio::ProcessGroup::leader());
+                }
+                #[cfg(windows)]
+                {
+                    command
+                        .wrap(process_wrap::tokio::CreationFlags(
+                            windows::Win32::System::Threading::CREATE_NEW_PROCESS_GROUP,
+                        ))
+                        .wrap(process_wrap::tokio::JobObject);
+                }
+
+                command.spawn().wrap_err(self.spawn_error_msg)?
+            }
+            None => {
+                return Ok(NodeKind::Dynamic);
+            }
+        };
+
+        let pid = child.id().context(
+            "Could not get the pid for the just spawned node and indicate that there is an error",
+        )?;
+        logger
+            .log(
+                LogLevel::Debug,
+                Some("spawner".into()),
+                format!("spawned node with pid {pid}"),
+            )
+            .await;
+
+        let dataflow_dir: PathBuf = self
+            .node_working_dir
+            .join("out")
+            .join(self.dataflow_id.to_string());
+        if !dataflow_dir.exists() {
+            std::fs::create_dir_all(&dataflow_dir).context("could not create dataflow_dir")?;
+        }
+        let (tx, mut rx) = mpsc::channel::<LogLine>(100);
+        let mut file = File::create(log::log_path(
+            &self.node_working_dir,
+            &self.dataflow_id,
+            &self.node.id,
+        ))
+        .await
+        .context("failed to create log file")?;
+        let mut child_stdout = tokio::io::BufReader::new(
+            child
+                .stdout()
+                .take()
+                .ok_or_else(|| eyre::eyre!("failed to take stdout"))?,
+        )
+        .take(MAX_LOG_LINE_BYTES as u64);
+        let stdout_tx = tx.clone();
+        let node_id = self.node.id.clone();
+        let mut logger_c = logger.try_clone().await?;
+        // Stdout listener stream
+        tokio::spawn(async move {
+            let mut finished = false;
+            while !finished {
+                let mut raw = Vec::new();
+                finished = match read_capped_line(&mut child_stdout, &mut raw)
+                    .await
+                    .wrap_err_with(|| {
+                        format!("failed to read stdout line from spawned node {node_id}")
+                    }) {
+                    Ok(eof) => eof,
+                    Err(err) => {
+                        logger_c
+                            .log(LogLevel::Warn, Some("daemon".into()), format!("{err:?}"))
+                            .await;
+                        // Stop on a persistent read error instead of looping
+                        // (which would busy-spin and flood the log channel).
+                        true
+                    }
+                };
+
+                let mut content = match String::from_utf8(raw) {
+                    Ok(s) => s,
+                    Err(err) => {
+                        let lossy = String::from_utf8_lossy(err.as_bytes());
+                        logger_c
+                            .log(
+                                LogLevel::Warn,
+                                Some("daemon".into()),
+                                format!(
+                                    "stdout not valid UTF-8 string ({}: {lossy}",
+                                    err.utf8_error()
+                                ),
+                            )
+                            .await;
+                        lossy.into_owned()
+                    }
+                };
+                truncate_log_line(&mut content);
+                let sent = stdout_tx
+                    .send(LogLine {
+                        content: content.clone(),
+                        stream: LogStream::Stdout,
+                    })
+                    .await;
+                if sent.is_err() {
+                    tracing::warn!("Could not log: {content}");
+                }
+            }
+        });
+
+        let mut child_stderr = tokio::io::BufReader::new(
+            child
+                .stderr()
+                .take()
+                .ok_or_else(|| eyre::eyre!("failed to take stderr"))?,
+        )
+        .take(MAX_LOG_LINE_BYTES as u64);
+
+        // Stderr listener stream
+        let stderr_tx = tx.clone();
+        let node_id = self.node.id.clone();
+        let daemon_tx_log = self.daemon_tx.clone();
+        tokio::spawn(async move {
+            let mut finished = false;
+            while !finished {
+                let mut raw = Vec::new();
+                finished = match read_capped_line(&mut child_stderr, &mut raw)
+                    .await
+                    .wrap_err_with(|| {
+                        format!("failed to read stderr line from spawned node {node_id}")
+                    }) {
+                    Ok(eof) => eof,
+                    Err(err) => {
+                        tracing::warn!("{err:?}");
+                        true
+                    }
+                };
+
+                let mut content = match String::from_utf8(raw) {
+                    Ok(s) => s,
+                    Err(err) => {
+                        let lossy = String::from_utf8_lossy(err.as_bytes());
+                        tracing::warn!(
+                            "stderr not valid UTF-8 string (node {node_id}): {}: {lossy}",
+                            err.utf8_error()
+                        );
+                        lossy.into_owned()
+                    }
+                };
+
+                truncate_log_line(&mut content);
+
+                // Store the truncated line in the crash-diagnostics ring buffer
+                // so a single over-long line cannot be retained in full here.
+                self.node_stderr_most_recent.force_push(content.clone());
+                let sent = stderr_tx
+                    .send(LogLine {
+                        content: content.clone(),
+                        stream: LogStream::Stderr,
+                    })
+                    .await;
+                if sent.is_err() {
+                    tracing::warn!("Could not log: {content}");
+                }
+            }
+        });
+
+        let (log_finish_tx, log_finish_rx) = oneshot::channel();
+        let dataflow_id = self.dataflow_id;
+
+        tokio::spawn(async move {
+            let exit_status: NodeExitStatus = loop {
+                tokio::select! {
+                    status = child.wait() => {
+                        break status.into();
+                    }
+                    result = op_rx.recv_async() => {
+                        match result {
+                            Ok(op) => op.execute(child.as_mut()),
+                            Err(_) => {
+                                // Sender dropped
+                                break child.wait().await.into();
+                            }
+                        }
+                    }
+                }
+            };
+
+            let _ = log_finish_rx.await;
+            // Drop `op_rx` here so any grace-kill task still holding
+            // the paired `op_tx` sees a closed channel on the next
+            // `submit()` instead of routing operations to the
+            // subsequent incarnation (dora-rs/adora#152).
+            drop(op_rx);
+            let _ = finished_tx.send(NodeProcessFinished { exit_status });
+        });
+
+        let node_id = self.node.id.clone();
+        let daemon_id = logger.inner().inner().daemon_id().clone();
+        let mut cloned_logger = logger
+            .inner()
+            .inner()
+            .inner()
+            .try_clone()
+            .await
+            .context("failed to clone logger")?;
+
+        let send_stdout_to = self
+            .node
+            .send_stdout_as()
+            .context("Could not resolve `send_stdout_as` configuration")?;
+        let send_logs_to = self
+            .node
+            .send_logs_as()
+            .context("Could not resolve `send_logs_as` configuration")?;
+        let min_log_level = self
+            .node
+            .min_log_level()
+            .context("Could not resolve `min_log_level` configuration")?;
+        let max_log_size = self
+            .node
+            .max_log_size()
+            .context("Could not resolve `max_log_size` configuration")?;
+        let max_rotated_files = self
+            .node
+            .max_rotated_files()
+            .context("Could not resolve `max_rotated_files` configuration")?
+            .unwrap_or(log::DEFAULT_MAX_ROTATED_FILES);
+        let daemon_tx_logs_as = if send_logs_to.is_some() {
+            Some(self.daemon_tx.clone())
+        } else {
+            None
+        };
+        let daemon_tx_log_broadcast = self.daemon_tx.clone();
+        let working_dir_c = self.node_working_dir.clone();
+        let uhlc = self.clock.clone();
+        let mut logger_c = logger.try_clone().await?;
+        // Log to file stream.
+        tokio::spawn(async move {
+            let mut bytes_written: u64 = 0;
+            while let Some(log_line) = rx.recv().await {
+                let LogLine { content, stream } = log_line;
+                let stream_str = match stream {
+                    LogStream::Stdout => "stdout",
+                    LogStream::Stderr => "stderr",
+                };
+
+                // If log is an output, we're sending the logs to the dataflow
+                if let Some(stdout_output_name) = &send_stdout_to {
+                    // Convert logs to a self-describing Arrow IPC DataMessage.
+                    let array = content.as_str().into_arrow();
+                    let array: ArrayData = array.into();
+                    if let Some((message, metadata)) = ipc_log_payload(&array, &uhlc) {
+                        let output_id = OutputId(
+                            node_id.clone(),
+                            DataId::from(stdout_output_name.to_string()),
+                        );
+                        let event = DoraEvent::Logs {
+                            dataflow_id,
+                            output_id,
+                            metadata,
+                            message,
+                        }
+                        .into();
+                        let event = Timestamped {
+                            inner: event,
+                            timestamp: uhlc.new_timestamp(),
+                        };
+                        // Use try_send to avoid blocking the log task when the
+                        // daemon event loop is busy (prevents deadlock chain:
+                        // daemon_tx full -> log task blocks -> stdout pipe fills -> node blocks).
+                        let _ = daemon_tx_log.try_send(event);
+                    }
+                }
+
+                let formatted = content.lines().fold(String::default(), |mut output, line| {
+                    output.push_str(line);
+                    output
+                });
+
+                // Build a LogMessage for both file writing and channel forwarding
+                let log_message = match serde_json::de::from_str::<LogMessageHelper>(&formatted) {
+                    Ok(log_msg) => {
+                        let mut message = LogMessage::from(log_msg);
+                        message.dataflow_id = Some(dataflow_id);
+                        message.node_id = Some(node_id.clone());
+                        message.daemon_id = Some(daemon_id.clone());
+                        message
+                    }
+                    Err(_) => LogMessage {
+                        daemon_id: Some(daemon_id.clone()),
+                        dataflow_id: Some(dataflow_id),
+                        build_id: None,
+                        level: dora_core::build::LogLevelOrStdout::Stdout,
+                        node_id: Some(node_id.clone()),
+                        target: None,
+                        message: formatted,
+                        file: None,
+                        line: None,
+                        module_path: None,
+                        timestamp: uhlc.new_timestamp().get_time().to_system_time().into(),
+                        fields: None,
+                    },
+                };
+
+                // Apply min_log_level filter
+                if let Some(min_level) = &min_log_level
+                    && !log_message.level.passes(min_level)
+                {
+                    continue;
+                }
+
+                // Broadcast to dora/logs subscribers (try_send to avoid
+                // blocking the log processing task if the daemon queue is full)
+                {
+                    let event = DoraEvent::LogBroadcast {
+                        dataflow_id,
+                        log_message: log_message.clone(),
+                    }
+                    .into();
+                    let event = Timestamped {
+                        inner: event,
+                        timestamp: uhlc.new_timestamp(),
+                    };
+                    if daemon_tx_log_broadcast.try_send(event).is_err() {
+                        tracing::debug!("dora/logs broadcast queue full, dropping log event");
+                    }
+                }
+
+                // Route structured logs via send_logs_as
+                if let (Some(logs_output_name), Some(daemon_tx)) =
+                    (&send_logs_to, &daemon_tx_logs_as)
+                    && let Ok(json) = serde_json::to_string(&log_message)
+                {
+                    let array = json.as_str().into_arrow();
+                    let array: ArrayData = array.into();
+                    if let Some((message, metadata)) = ipc_log_payload(&array, &uhlc) {
+                        let output_id =
+                            OutputId(node_id.clone(), DataId::from(logs_output_name.to_string()));
+                        let event = DoraEvent::Logs {
+                            dataflow_id,
+                            output_id,
+                            metadata,
+                            message,
+                        }
+                        .into();
+                        let event = Timestamped {
+                            inner: event,
+                            timestamp: uhlc.new_timestamp(),
+                        };
+                        let _ = daemon_tx.try_send(event);
+                    }
+                }
+
+                // Write JSONL to log file
+                let ts = log_message
+                    .timestamp
+                    .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+                let log_entry = serde_json::json!({
+                    "ts": ts,
+                    "level": match &log_message.level {
+                        dora_core::build::LogLevelOrStdout::LogLevel(l) => match l {
+                            LogLevel::Error => "error",
+                            LogLevel::Warn => "warn",
+                            LogLevel::Info => "info",
+                            LogLevel::Debug => "debug",
+                            LogLevel::Trace => "trace",
+                        },
+                        dora_core::build::LogLevelOrStdout::Stdout => "stdout",
+                    },
+                    "node": node_id.to_string(),
+                    "stream": stream_str,
+                    "msg": &log_message.message,
+                    "target": &log_message.target,
+                    "fields": &log_message.fields,
+                });
+                let mut json_bytes = serde_json::to_vec(&log_entry).unwrap_or_default();
+                json_bytes.push(b'\n');
+                let write_len = json_bytes.len() as u64;
+                match file.write_all(&json_bytes).await {
+                    Ok(_) => {
+                        bytes_written += write_len;
+                    }
+                    Err(err) => {
+                        logger_c
+                            .log(
+                                LogLevel::Error,
+                                Some("daemon".into()),
+                                format!("Could not write log to file: {err}"),
+                            )
+                            .await;
+                    }
+                }
+
+                // Rotate if max_log_size exceeded
+                if let Some(max_size) = max_log_size
+                    && bytes_written >= max_size
+                {
+                    // Flush and drop the current file handle
+                    let _ = file.flush().await;
+                    drop(file);
+                    if let Err(err) = log::rotate_log_files(
+                        &working_dir_c,
+                        &dataflow_id,
+                        &node_id,
+                        max_rotated_files,
+                    ) {
+                        logger_c
+                            .log(
+                                LogLevel::Error,
+                                Some("daemon".into()),
+                                format!("Could not rotate log files: {err}"),
+                            )
+                            .await;
+                    }
+                    // Create a fresh log file
+                    file = match File::create(log::log_path(&working_dir_c, &dataflow_id, &node_id))
+                        .await
+                    {
+                        Ok(f) => f,
+                        Err(err) => {
+                            logger_c
+                                .log(
+                                    LogLevel::Error,
+                                    Some("daemon".into()),
+                                    format!("Could not create new log file after rotation: {err}"),
+                                )
+                                .await;
+                            break;
+                        }
+                    };
+                    bytes_written = 0;
+                }
+
+                // Forward to channel/coordinator for live display
+                if std::env::var("DORA_QUIET").is_err() {
+                    cloned_logger.log(log_message).await;
+                }
+
+                // Note: no per-line sync_all() — OS write-back is sufficient
+                // for log data. Avoids 1000+ fsync/s for high-frequency loggers.
+            }
+            // Note: file may have been rotated (drop+recreate) inside the loop.
+            // No explicit flush needed here — the file is flushed during rotation
+            // and will be flushed on drop when this task ends.
+            let _ = log_finish_tx.send(()).map_err(|_| {
+                logger_c.log(
+                    LogLevel::Error,
+                    Some("daemon".into()),
+                    "Could not inform that log file thread finished".to_string(),
+                )
+            });
+        });
+        Ok(NodeKind::Spawned { pid })
+    }
+}
+
+#[must_use]
+enum NodeKind {
+    Dynamic,
+    Spawned { pid: u32 },
+}
+
+struct NodeProcessFinished {
+    exit_status: NodeExitStatus,
+    // Note: `op_rx` used to be returned here and recycled for the next
+    // incarnation. That allowed a grace-kill task holding the old
+    // `op_tx` to send SoftKill/Kill to the *new* process after a
+    // restart, because both incarnations shared the same channel
+    // (dora-rs/adora#152). The receiver is now dropped at the end of
+    // the spawn_inner task and each restart creates a fresh channel
+    // pair.
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn read_all_lines(input: &[u8]) -> Vec<Vec<u8>> {
+        let mut reader = tokio::io::BufReader::new(input).take(MAX_LOG_LINE_BYTES as u64);
+        let mut lines = Vec::new();
+        loop {
+            let mut raw = Vec::new();
+            let eof = read_capped_line(&mut reader, &mut raw).await.unwrap();
+            if !raw.is_empty() {
+                lines.push(raw);
+            }
+            if eof {
+                break;
+            }
+        }
+        lines
+    }
+
+    #[tokio::test]
+    async fn reads_plain_lines() {
+        assert_eq!(
+            read_all_lines(b"hello\nworld\n").await,
+            vec![b"hello\n".to_vec(), b"world\n".to_vec()]
+        );
+    }
+
+    #[tokio::test]
+    async fn reads_final_line_without_newline() {
+        assert_eq!(
+            read_all_lines(b"a\nno-newline").await,
+            vec![b"a\n".to_vec(), b"no-newline".to_vec()]
+        );
+    }
+
+    #[tokio::test]
+    async fn caps_and_discards_overlong_line() {
+        // One line longer than the cap, followed by a normal line.
+        let mut input = vec![b'a'; MAX_LOG_LINE_BYTES + 4096];
+        input.push(b'\n');
+        input.extend_from_slice(b"next\n");
+
+        let lines = read_all_lines(&input).await;
+        assert_eq!(lines.len(), 2, "over-long line must not be split unbounded");
+        // The over-long line is capped: at most MAX_LOG_LINE_BYTES + 1 bytes
+        // are buffered, never the full multi-MB line.
+        assert!(
+            lines[0].len() <= MAX_LOG_LINE_BYTES + 1,
+            "buffered {} bytes, expected <= {}",
+            lines[0].len(),
+            MAX_LOG_LINE_BYTES + 1
+        );
+        // The remainder of the over-long line is discarded, so the next line
+        // is read intact rather than being merged with the overflow.
+        assert_eq!(lines[1], b"next\n".to_vec());
+    }
+}

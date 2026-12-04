@@ -1,0 +1,747 @@
+#!/home/HwHiAiUser/.conda/envs/gosim/bin/python
+# -*- coding: utf-8 -*-
+"""valve-detect skill: 阀门识别（调用 PC 端千问推理服务）
+
+octos 调用协议：main <工具名>，参数 JSON 走 stdin
+环境变量 VALVE_SERVER 可覆盖识别服务地址（默认 http://127.0.0.1:8789）
+"""
+import json
+import math
+import os
+import sys
+import time
+import urllib.request
+
+import requests
+
+SERVER = os.environ.get("VALVE_SERVER", "http://192.168.1.153:8789")
+BRIDGE_URL = os.environ.get("ARM_BRIDGE_URL", "http://127.0.0.1:8768")
+DEFAULT_DORA_MOVEIT2 = os.environ.get("DORA_MOVEIT2", "/home/HwHiAiUser/octos-deploy/dora-moveit2")
+DEFAULT_SO101_MODEL = os.path.join(
+    DEFAULT_DORA_MOVEIT2,
+    "examples",
+    "move_group_demo",
+    "models",
+    "so101_pickplace_hw_scaled_114.xml",
+)
+HAND_EYE_FILE = os.environ.get(
+    "VALVE_HAND_EYE_FILE",
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), "gemini335_hand_eye.json"),
+)
+DEVICE = 4  # 板子相机 video4（与 camera_capture.py 一致）
+VALVE_INITIAL_POSE_DEG = {
+    "shoulder_pan": -7.516,
+    "shoulder_lift": -74.066,
+    "elbow_flex": 45.0,
+    "wrist_flex": 90.0,
+    "wrist_roll": -4.615,
+    "gripper": 80.934,
+}
+ARM_JOINT_ORDER = ["shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_roll"]
+_MODEL = None
+_DATA = None
+
+
+def octos_dora_bridge_root():
+    home = os.path.expanduser("~")
+    candidates = [
+        os.environ.get("OCTOS_DORA_BRIDGE"),
+        os.path.join(home, "octos-deploy", "octos-dora-bridge"),
+        "/home/dora/.octos/skills/skills/octos-dora-bridge",
+    ]
+    for path in candidates:
+        if path and os.path.isdir(os.path.join(path, "bridge")):
+            return path
+    raise RuntimeError("octos-dora-bridge not found; set OCTOS_DORA_BRIDGE")
+
+
+def fail(msg):
+    print(json.dumps({"output": msg, "success": False}, ensure_ascii=False))
+    sys.exit(1)
+
+
+def capture():
+    """板子现场拍照（MJPG 1080p），存 /tmp/valve_shot.jpg"""
+    import cv2
+    cap = cv2.VideoCapture(DEVICE)
+    cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc("M", "J", "P", "G"))
+    cap.set(cv2.CAP_PROP_FRAME_WIDTH, 1920)
+    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 1080)
+    if not cap.isOpened():
+        fail(f"无法打开 /dev/video{DEVICE}")
+    ok, frame = cap.read()
+    cap.release()
+    if not ok:
+        fail("读帧失败")
+    path = "/tmp/valve_shot.jpg"
+    cv2.imwrite(path, frame)
+    return path
+
+
+def detect(image_path):
+    with open(image_path, "rb") as f:
+        r = requests.post(f"{SERVER}/detect",
+                          files={"file": ("shot.jpg", f, "image/jpeg")},
+                          timeout=300)
+    r.raise_for_status()
+    return r.json()
+
+
+def _intrinsics_value(intrinsics, key):
+    if isinstance(intrinsics, dict):
+        return float(intrinsics[key])
+    return float(getattr(intrinsics, key))
+
+
+def select_handle(result, handle_index=0):
+    handles = [v for v in result.get("valves", []) if v.get("type") == "handle"]
+    if not handles:
+        raise ValueError("no blue valve handle detected")
+    if handle_index < 0 or handle_index >= len(handles):
+        raise ValueError(f"handle_index {handle_index} out of range for {len(handles)} handle(s)")
+    return handles[handle_index]
+
+
+def valid_depth_values(depth_mm, u, v, radius, *, min_depth_mm=50, max_depth_mm=600):
+    import numpy as np
+
+    h, w = depth_mm.shape[:2]
+    x1, x2 = max(0, u - radius), min(w, u + radius + 1)
+    y1, y2 = max(0, v - radius), min(h, v + radius + 1)
+    window = np.asarray(depth_mm[y1:y2, x1:x2], dtype=np.float64)
+    valid = window[(window >= min_depth_mm) & (window <= max_depth_mm)]
+    if valid.size == 0:
+        raise ValueError(f"no valid depth around pixel [{u}, {v}]")
+    return valid
+
+
+def valid_handle_region_depth(depth_mm, handle, u, v, radius, *, min_depth_mm=50, max_depth_mm=600):
+    import numpy as np
+
+    bbox = handle.get("bbox_px") or handle.get("bbox")
+    if not bbox or len(bbox) != 4:
+        raise ValueError(f"no valid depth around pixel [{u}, {v}]")
+
+    h, w = depth_mm.shape[:2]
+    x1, y1, x2, y2 = [int(round(float(x))) for x in bbox]
+    x1, x2 = sorted((x1, x2))
+    y1, y2 = sorted((y1, y2))
+    x1, x2 = max(0, x1 - radius), min(w, x2 + radius + 1)
+    y1, y2 = max(0, y1 - radius), min(h, y2 + radius + 1)
+    window = np.asarray(depth_mm[y1:y2, x1:x2], dtype=np.float64)
+    mask = (window >= min_depth_mm) & (window <= max_depth_mm)
+    ys, xs = np.nonzero(mask)
+    if ys.size == 0:
+        raise ValueError(f"no valid depth around pixel [{u}, {v}]")
+
+    abs_xs = xs + x1
+    abs_ys = ys + y1
+    dist2 = (abs_xs - float(u)) ** 2 + (abs_ys - float(v)) ** 2
+    nearest = int(np.argmin(dist2))
+    order = np.argsort(dist2)[: min(100, ys.size)]
+    return int(abs_xs[nearest]), int(abs_ys[nearest]), window[ys[order], xs[order]]
+
+
+def valid_valve_plane_depth(result, depth_mm, u, v, radius, *, min_depth_mm=50, max_depth_mm=600):
+    import numpy as np
+
+    valves = [obj for obj in result.get("valves", []) if obj.get("type") == "valve"]
+    if not valves:
+        raise ValueError(f"no valid depth around pixel [{u}, {v}]")
+
+    h, w = depth_mm.shape[:2]
+    candidates = []
+    for valve in valves:
+        bbox = valve.get("bbox_px") or valve.get("bbox")
+        if not bbox or len(bbox) != 4:
+            continue
+        x1, y1, x2, y2 = [int(round(float(x))) for x in bbox]
+        x1, x2 = sorted((x1, x2))
+        y1, y2 = sorted((y1, y2))
+        cx = (x1 + x2) / 2.0
+        cy = (y1 + y2) / 2.0
+        candidates.append(((cx - float(u)) ** 2 + (cy - float(v)) ** 2, (x1, y1, x2, y2)))
+    candidates.sort(key=lambda item: item[0])
+
+    for _, (x1, y1, x2, y2) in candidates:
+        for pad in (0, radius, radius * 2, radius * 4, radius * 8):
+            xx1, xx2 = max(0, x1 - pad), min(w, x2 + pad + 1)
+            yy1, yy2 = max(0, y1 - pad), min(h, y2 + pad + 1)
+            window = np.asarray(depth_mm[yy1:yy2, xx1:xx2], dtype=np.float64)
+            mask = (window >= min_depth_mm) & (window <= max_depth_mm)
+            ys, xs = np.nonzero(mask)
+            if ys.size == 0:
+                continue
+            abs_xs = xs + xx1
+            abs_ys = ys + yy1
+            dist2 = (abs_xs - float(u)) ** 2 + (abs_ys - float(v)) ** 2
+            order = np.argsort(dist2)[: min(100, ys.size)]
+            return window[ys[order], xs[order]]
+    raise ValueError(f"no valid depth around pixel [{u}, {v}]")
+
+
+def pixel_to_camera(u, v, depth_m, intrinsics):
+    fx = _intrinsics_value(intrinsics, "fx")
+    fy = _intrinsics_value(intrinsics, "fy")
+    cx = _intrinsics_value(intrinsics, "cx")
+    cy = _intrinsics_value(intrinsics, "cy")
+    return [
+        (float(u) - cx) * float(depth_m) / fx,
+        (float(v) - cy) * float(depth_m) / fy,
+        float(depth_m),
+    ]
+
+
+def compute_handle_target(result, depth_mm, intrinsics, *, depth_window_px=15, handle_index=0):
+    import numpy as np
+
+    handle = select_handle(result, int(handle_index))
+    if "centroid_px" not in handle:
+        raise ValueError("detected handle has no centroid_px")
+    u, v = [int(round(x)) for x in handle["centroid_px"]]
+    depth_source = "handle_centroid"
+    try:
+        valid = valid_depth_values(depth_mm, u, v, int(depth_window_px))
+    except ValueError:
+        try:
+            u, v, valid = valid_handle_region_depth(depth_mm, handle, u, v, int(depth_window_px))
+            depth_source = "handle_region"
+        except ValueError:
+            valid = valid_valve_plane_depth(result, depth_mm, u, v, int(depth_window_px))
+            depth_source = "valve_plane"
+    depth_m = float(np.median(valid)) / 1000.0
+    point_camera = pixel_to_camera(u, v, depth_m, intrinsics)
+    return {
+        "handle": handle,
+        "handle_px": [u, v],
+        "depth_m": depth_m,
+        "depth_source": depth_source,
+        "point_camera_m": point_camera,
+        "depth_samples": int(valid.size),
+    }
+
+
+def rpy_to_rot(rpy):
+    import numpy as np
+
+    roll, pitch, yaw = [float(v) for v in rpy]
+    cr, sr = np.cos(roll), np.sin(roll)
+    cp, sp = np.cos(pitch), np.sin(pitch)
+    cy, sy = np.cos(yaw), np.sin(yaw)
+    return np.array([
+        [cy * cp, cy * sp * sr - sy * cr, cy * sp * cr + sy * sr],
+        [sy * cp, sy * sp * sr + cy * cr, sy * sp * cr - cy * sr],
+        [-sp, cp * sr, cp * cr],
+    ], dtype=np.float64)
+
+
+def wrist_camera_transform_from_calibration(data):
+    import numpy as np
+
+    hand_eye = data.get("T_cam_in_wrist")
+    if not hand_eye:
+        return None
+    transform = np.eye(4, dtype=np.float64)
+    transform[:3, :3] = rpy_to_rot(hand_eye["rpy"])
+    transform[:3, 3] = np.asarray(hand_eye["translation"], dtype=np.float64)
+    return transform
+
+
+def extract_joint_positions(state):
+    candidates = [state]
+    if isinstance(state, dict):
+        for key in ("stream", "state", "robot_state"):
+            value = state.get(key)
+            if isinstance(value, dict):
+                candidates.append(value)
+
+    for candidate in candidates:
+        if not isinstance(candidate, dict):
+            continue
+        for key in ("joints", "joint_positions", "positions"):
+            joints = candidate.get(key)
+            if isinstance(joints, list) and len(joints) >= 5:
+                return [float(v) for v in joints[:5]]
+    raise RuntimeError("No live SO101 joint state available from bridge")
+
+
+def current_joint_positions():
+    return extract_joint_positions(bridge_tool("get_state", {}, timeout=3))
+
+
+def configure_so101_fk_runtime():
+    os.environ.setdefault("MODEL_NAME", DEFAULT_SO101_MODEL)
+
+
+def forward_kinematics(joints):
+    import mujoco
+    import numpy as np
+
+    global _MODEL, _DATA
+    configure_so101_fk_runtime()
+    if _MODEL is None:
+        _MODEL = mujoco.MjModel.from_xml_path(os.environ["MODEL_NAME"])
+        _DATA = mujoco.MjData(_MODEL)
+    assert _DATA is not None
+
+    q = np.asarray([float(v) for v in joints[:5]], dtype=np.float64)
+    arm_qpos = slice(7, 12) if _MODEL.nq >= 12 else slice(0, 5)
+    _DATA.qpos[:] = 0
+    _DATA.qpos[arm_qpos] = q
+    mujoco.mj_forward(_MODEL, _DATA)
+
+    body_id = mujoco.mj_name2id(_MODEL, mujoco.mjtObj.mjOBJ_BODY, "gripper")
+    transform = np.eye(4, dtype=np.float64)
+    transform[:3, :3] = _DATA.xmat[body_id].reshape(3, 3).copy()
+    transform[:3, 3] = _DATA.xpos[body_id].copy()
+    return transform
+
+
+def base_camera_transform_from_hand_eye(data):
+    import numpy as np
+
+    t_cam_in_wrist = wrist_camera_transform_from_calibration(data)
+    if t_cam_in_wrist is None:
+        return None
+    joints = current_joint_positions()
+    return np.asarray(forward_kinematics(joints), dtype=np.float64) @ t_cam_in_wrist
+
+
+def load_hand_eye_transform(path=HAND_EYE_FILE):
+    import numpy as np
+
+    if not os.path.exists(path):
+        return None
+    with open(path, encoding="utf-8") as f:
+        data = json.load(f)
+
+    dynamic_transform = base_camera_transform_from_hand_eye(data)
+    if dynamic_transform is not None:
+        return dynamic_transform
+
+    matrix = data.get("T_base_camera", data)
+    transform = np.asarray(matrix, dtype=np.float64)
+    if transform.shape != (4, 4):
+        raise ValueError(f"hand-eye transform must be 4x4, got {transform.shape}")
+    return transform
+
+
+def transform_point(point, transform):
+    import numpy as np
+
+    p = np.asarray([float(point[0]), float(point[1]), float(point[2]), 1.0])
+    out = np.asarray(transform, dtype=np.float64) @ p
+    return [float(out[0]), float(out[1]), float(out[2])]
+
+
+def apply_approach_offset(point_base, approach_vector_base, offset_m):
+    import numpy as np
+
+    vec = np.asarray(approach_vector_base, dtype=np.float64)
+    norm = float(np.linalg.norm(vec))
+    if norm == 0:
+        raise ValueError("approach_vector_base must be non-zero")
+    unit = vec / norm
+    point = np.asarray(point_base, dtype=np.float64)
+    target = point - unit * float(offset_m)
+    return [float(v) for v in target]
+
+
+def build_move_to_pose_args(position, orientation=None):
+    return {
+        "pose": {
+            "position": [float(v) for v in position],
+            "orientation": list(orientation or [1, 0, 0, 0]),
+        },
+        "control_source": "octos",
+    }
+
+
+def initial_arm_joints_rad():
+    return [math.radians(float(VALVE_INITIAL_POSE_DEG[name])) for name in ARM_JOINT_ORDER]
+
+
+def build_move_to_joint_state_args(joints):
+    return {
+        "joints": [float(v) for v in joints],
+        "control_source": "octos",
+    }
+
+
+def bridge_tool(name, args, timeout=45):
+    payload = json.dumps({"args": args}).encode()
+    req = urllib.request.Request(
+        f"{BRIDGE_URL}/tools/{name}",
+        data=payload,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        body = json.loads(resp.read().decode())
+    if not body.get("ok", False):
+        raise RuntimeError(body.get("msg") or f"{name} failed: {body}")
+    return body.get("data")
+
+
+def wait_for_arm_settle(max_wait_s=8.0, sample_s=0.15, stable_s=0.45, joint_delta_rad=0.004):
+    try:
+        first = bridge_tool("get_state", {}, timeout=3)
+    except Exception:
+        time.sleep(min(max_wait_s, 1.0))
+        return
+    last = first.get("joints") or first.get("joint_positions") or first.get("positions")
+    if not last:
+        time.sleep(min(max_wait_s, 1.0))
+        return
+    deadline = time.monotonic() + float(max_wait_s)
+    stable_for = 0.0
+    while time.monotonic() < deadline:
+        time.sleep(sample_s)
+        current_state = bridge_tool("get_state", {}, timeout=3)
+        current = current_state.get("joints") or current_state.get("joint_positions") or current_state.get("positions")
+        if not current:
+            return
+        delta = max(abs(float(a) - float(b)) for a, b in zip(current[:5], last[:5]))
+        if delta <= joint_delta_rad:
+            stable_for += sample_s
+            if stable_for >= stable_s:
+                return
+        else:
+            stable_for = 0.0
+        last = current
+
+
+def move_so101_to_pose(position, timeout=45):
+    result = bridge_tool(
+        "vendor.moveit.arm.move_to_pose",
+        build_move_to_pose_args(position),
+        timeout=timeout,
+    )
+    wait_for_arm_settle()
+    return result
+
+
+def move_so101_to_valve_initial(timeout=45):
+    result = bridge_tool(
+        "vendor.moveit.arm.move_to_joint_state",
+        build_move_to_joint_state_args(initial_arm_joints_rad()),
+        timeout=timeout,
+    )
+    wait_for_arm_settle()
+    return result
+
+
+def capture_orbbec_rgbd():
+    """Capture one aligned RGB-D frame from Orbbec 335."""
+    import cv2
+    import numpy as np
+
+    bridge_path = os.path.join(octos_dora_bridge_root(), "bridge")
+    if bridge_path not in sys.path:
+        sys.path.insert(0, bridge_path)
+    from octos_camera.orbbec_gemini335 import Gemini335Camera
+
+    cam = Gemini335Camera(warmup_frames=15)
+    try:
+        frame = cam.read(timeout_ms=5000)
+        depth_mm = np.rint(frame.depth_m.astype(np.float32) * 1000.0).astype(np.uint16)
+        intr = frame.intrinsics
+        intrinsics = {
+            "fx": float(intr.fx),
+            "fy": float(intr.fy),
+            "cx": float(intr.cx),
+            "cy": float(intr.cy),
+            "width": int(intr.width),
+            "height": int(intr.height),
+        }
+
+        image_path = "/tmp/valve_orbbec_rgb.jpg"
+        cv2.imwrite(image_path, frame.color_bgr)
+        return image_path, depth_mm, intrinsics
+    finally:
+        cam.close()
+
+
+def _bool_param(value, default=False):
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        return value.lower() in ("1", "true", "yes", "y", "on")
+    return bool(value)
+
+
+def should_move_to_initial(params):
+    return _bool_param(params.get("move_to_initial"), default=True)
+
+
+def _json_from_model_text(raw):
+    text = raw.strip()
+    if text.startswith("```"):
+        text = text.strip("`").strip()
+        if text.startswith("json"):
+            text = text[4:].strip()
+    return json.loads(text)
+
+
+def normalize_vlm_control_action(raw_action, max_step_m=0.01):
+    if isinstance(raw_action, str):
+        action = _json_from_model_text(raw_action)
+    else:
+        action = dict(raw_action)
+
+    name = str(action.get("action", "")).strip().lower()
+    allowed = {"stop", "move_to_handle", "nudge", "retreat"}
+    if name not in allowed:
+        raise ValueError(f"unsupported VLM action: {name}")
+
+    out = {
+        "action": name,
+        "direction": str(action.get("direction", "none")).strip().lower(),
+        "step_m": 0.0,
+        "reason": str(action.get("reason", "")),
+    }
+    if name in {"nudge", "retreat"}:
+        step = abs(float(action.get("step_m", 0.0)))
+        out["step_m"] = min(step, float(max_step_m))
+    return out
+
+
+def apply_vlm_nudge(point_base, action):
+    direction = action.get("direction")
+    step = float(action.get("step_m", 0.0))
+    deltas = {
+        "left": [0.0, step, 0.0],
+        "right": [0.0, -step, 0.0],
+        "up": [0.0, 0.0, step],
+        "down": [0.0, 0.0, -step],
+        "forward": [step, 0.0, 0.0],
+        "back": [-step, 0.0, 0.0],
+        "backward": [-step, 0.0, 0.0],
+    }
+    if direction not in deltas:
+        raise ValueError(f"unsupported VLM nudge direction: {direction}")
+    delta = deltas[direction]
+    return [float(point_base[i]) + delta[i] for i in range(3)]
+
+
+def call_vlm_control_planner(image_path, detection, goal, max_step_m):
+    with open(image_path, "rb") as f:
+        r = requests.post(
+            f"{SERVER}/plan-valve-action",
+            files={"file": ("shot.jpg", f, "image/jpeg")},
+            data={
+                "goal": goal,
+                "max_step_m": str(max_step_m),
+                "detection_json": json.dumps(detection, ensure_ascii=False),
+            },
+            timeout=300,
+        )
+    r.raise_for_status()
+    payload = r.json()
+    return normalize_vlm_control_action(payload.get("action", payload), max_step_m=max_step_m)
+
+
+def valve_vlm_control_trial(params):
+    goal = str(params.get("goal", "open"))
+    max_steps = max(1, min(int(params.get("max_steps", 3)), 10))
+    max_step_m = min(abs(float(params.get("max_step_m", 0.01))), 0.02)
+    execute = _bool_param(params.get("execute"), default=False)
+    move_to_initial = should_move_to_initial(params)
+    approach_offset_m = float(params.get("approach_offset_m", 0.04))
+    approach_vector_base = params.get("approach_vector_base", [0, 0, -1])
+
+    initial_motion_result = None
+    if move_to_initial:
+        initial_motion_result = move_so101_to_valve_initial()
+
+    steps = []
+    for idx in range(max_steps):
+        image_path, depth_mm, intrinsics = capture_orbbec_rgbd()
+        detection = detect(image_path)
+        target = compute_handle_target(
+            detection,
+            depth_mm,
+            intrinsics,
+            depth_window_px=int(params.get("depth_window_px", 15)),
+            handle_index=int(params.get("handle_index", 0)),
+        )
+
+        point_base = None
+        approach_base = None
+        command_point = None
+        motion_result = None
+        transform = load_hand_eye_transform()
+        if transform is not None:
+            point_base = transform_point(target["point_camera_m"], transform)
+            approach_base = apply_approach_offset(point_base, approach_vector_base, approach_offset_m)
+        elif execute:
+            raise ValueError(f"execute=true requires hand-eye transform file: {HAND_EYE_FILE}")
+
+        action = call_vlm_control_planner(image_path, detection, goal, max_step_m)
+        if action["action"] == "move_to_handle":
+            command_point = approach_base
+        elif action["action"] == "nudge":
+            if approach_base is None:
+                raise ValueError("VLM requested nudge but no base-frame point is available")
+            command_point = apply_vlm_nudge(approach_base, action)
+        elif action["action"] == "retreat":
+            if approach_base is None:
+                raise ValueError("VLM requested retreat but no base-frame point is available")
+            command_point = apply_approach_offset(approach_base, approach_vector_base, action["step_m"])
+
+        if execute and command_point is not None:
+            motion_result = move_so101_to_pose(command_point)
+
+        step = {
+            "step": idx + 1,
+            "image": image_path,
+            "goal": goal,
+            "vlm_action": action,
+            "handle_px": target["handle_px"],
+            "depth_m": target["depth_m"],
+            "point_camera_m": target["point_camera_m"],
+            "point_base_m": point_base,
+            "approach_point_base_m": approach_base,
+            "command_point_base_m": command_point,
+            "motion_executed": bool(execute and command_point is not None),
+            "motion_result": motion_result,
+        }
+        steps.append(step)
+        if action["action"] == "stop":
+            break
+        if not execute:
+            break
+
+    return {
+        "goal": goal,
+        "execute": execute,
+        "move_to_initial": move_to_initial,
+        "initial_pose_deg": VALVE_INITIAL_POSE_DEG,
+        "initial_motion_result": initial_motion_result,
+        "steps": steps,
+    }
+
+
+def valve_move_so101_to_handle(params):
+    execute = _bool_param(params.get("execute"), default=False)
+    move_to_initial = should_move_to_initial(params)
+    initial_motion_result = None
+    if move_to_initial:
+        initial_motion_result = move_so101_to_valve_initial()
+
+    image_path, depth_mm, intrinsics = capture_orbbec_rgbd()
+    result = detect(image_path)
+    target = compute_handle_target(
+        result,
+        depth_mm,
+        intrinsics,
+        depth_window_px=int(params.get("depth_window_px", 15)),
+        handle_index=int(params.get("handle_index", 0)),
+    )
+
+    transform = load_hand_eye_transform()
+    point_base = None
+    approach_base = None
+    motion_result = None
+    approach_offset_m = float(params.get("approach_offset_m", 0.04))
+    approach_vector_base = params.get("approach_vector_base", [0, 0, -1])
+
+    if transform is not None:
+        point_base = transform_point(target["point_camera_m"], transform)
+        approach_base = apply_approach_offset(point_base, approach_vector_base, approach_offset_m)
+        if execute:
+            motion_result = move_so101_to_pose(approach_base)
+    elif execute:
+        raise ValueError(f"execute=true requires hand-eye transform file: {HAND_EYE_FILE}")
+
+    return {
+        "image": image_path,
+        "detection": result,
+        **target,
+        "point_base_m": point_base,
+        "approach_point_base_m": approach_base,
+        "approach_offset_m": approach_offset_m,
+        "motion_executed": bool(execute and transform is not None),
+        "motion_result": motion_result,
+        "move_to_initial": move_to_initial,
+        "initial_pose_deg": VALVE_INITIAL_POSE_DEG,
+        "initial_motion_result": initial_motion_result,
+        "hand_eye_file": HAND_EYE_FILE,
+    }
+
+
+def summarize(result):
+    valves = [v for v in result.get("valves", []) if v.get("type") == "valve"]
+    handles = [v for v in result.get("valves", []) if v.get("type") == "handle"]
+    if not valves:
+        return "图中未检测到阀门"
+    parts = []
+    for i, v in enumerate(valves, 1):
+        parts.append(
+            f"阀门{i}: 状态={v.get('state')}, 朝向={v.get('handle_orientation')}, "
+            f"质心={v.get('centroid_px')}")
+    for i, h in enumerate(handles, 1):
+        parts.append(
+            f"手柄{i}: 质心={h.get('centroid_px')}, "
+            f"像素长度={h.get('handle_px_length')}")
+    return "；".join(parts)
+
+
+def main():
+    tool = sys.argv[1] if len(sys.argv) > 1 else "unknown"
+    if tool not in ("valve_detect", "valve_move_so101_to_handle", "valve_vlm_control_trial"):
+        fail(f"Unknown tool '{tool}'")
+
+    params = {}
+    if not sys.stdin.isatty():
+        try:
+            params = json.load(sys.stdin)
+        except json.JSONDecodeError:
+            fail("参数 JSON 解析失败")
+
+    try:
+        if tool == "valve_detect":
+            image = params.get("image")
+            if not image:
+                image = capture()
+            result = detect(image)
+            output = summarize(result)
+        else:
+            if tool == "valve_move_so101_to_handle":
+                result = valve_move_so101_to_handle(params)
+                point_base = result.get("point_base_m")
+                if point_base is None:
+                    output = (
+                        f"检测到蓝色手柄，像素={result['handle_px']}，"
+                        f"深度={result['depth_m']:.3f}m，camera={result['point_camera_m']}；"
+                        f"未找到手眼标定文件，未控制机械臂"
+                    )
+                else:
+                    output = (
+                        f"检测到蓝色手柄，像素={result['handle_px']}，"
+                        f"深度={result['depth_m']:.3f}m，base={point_base}，"
+                        f"预接近点={result['approach_point_base_m']}，"
+                        f"execute={result['motion_executed']}"
+                    )
+            else:
+                result = valve_vlm_control_trial(params)
+                last = result["steps"][-1] if result["steps"] else {}
+                output = (
+                    f"VLM受限控制试验完成: goal={result['goal']}，"
+                    f"steps={len(result['steps'])}，"
+                    f"last_action={last.get('vlm_action')}，execute={result['execute']}"
+                )
+    except Exception as e:
+        fail(f"{tool} 失败: {e}")
+
+    print(json.dumps({
+        "output": output,
+        "success": True,
+        "detail": result,
+    }, ensure_ascii=False))
+
+
+if __name__ == "__main__":
+    main()

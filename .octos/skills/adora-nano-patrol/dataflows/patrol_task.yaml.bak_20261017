@@ -1,0 +1,130 @@
+# ============================================================
+# patrol_task.yaml — 自动巡检 dataflow（启动即跑）
+#
+# octos 调 run_patrol 工具 = dora run 本 dataflow：
+# main（bash）先把参数 JSON 写 /tmp/patrol_params.json → 前台 dora run
+# → 本 dataflow 启动即跑巡逻（无 HTTP 触发、无常驻）
+# → orchestration 终态写 /tmp/patrol_result.json 后退出
+# → keepalive 退出 → dora run 判数据流结束自拆（零 pkill）
+# → main 读结果文件 → stdout envelope 回 octos
+#
+# 依赖（各站任务自带，patrol 自己不碰串口/相机/bridge 内部协议）：
+# 1. 常驻导航数据流（8769）——**巡逻全程不重启**（重启会丢定位），
+# 由 ~/start_valve_env.sh 之外的导航栈脚本拉起，patrol 只调 nav skill main
+# 2. 臂类 skill（valve/object/meter）各自拉起/自愈 8768 bridge + 自己的数据流，
+# 站间自起自拆，patrol 只等它们的 main 子进程退出（触发机制）
+# 3. 本机 VLM（8789）——各站 skill 内部使用
+#
+# 站间触发不在 dora 消息层：orchestration 进程内顺序 Popen 各 skill main，
+# 「子进程退出」就是触发事件；本数据流只提供生命周期 + tick 时钟。
+#
+# 手动（正常情况不需要）：
+# patrol_stop 工具写 /tmp/patrol_stop → 下一站间隙生效（软件停止）
+# 强杀残留：pkill -f 'patrol[_]nodes' + pkill -f 'dora run.*patrol[_]task.yaml'
+# （字符类防 pkill 自伤。本 dataflow 自身不做任何 pkill）
+# ============================================================
+nodes:
+  # ---------------------------------------------------------- keepalive（保活 + 时钟）
+  # 对外行为复刻 valve/meter 的 keepalive 节点：输出 tick 给 orchestration，
+  # 收到 orchestration 的 done 消息（未来扩展）或 done 通道关闭（INPUT_CLOSED，
+  # 当前 orchestration 不发消息、退出即关通道）或数据流停止时退出 → 数据流自拆。
+  #
+  # ⚠️ tick 源 = dora 内建定时器 dora/timer/millis/1000。dora 1.0 的 dora/timer/*
+  # 只能作为节点 inputs 的源，**不能当节点 path**——
+  # `path: dora/timer/millis/1000` 在 dora run 时直接报
+  # "Could not find source path `dora/timer/millis/1000`"（dora-cli 1.0.0-rc.4）。
+  # 故此处用一个内联 python 把定时器 tick 转发成 keepalive/tick 输出。
+  # 载荷与 valve 保持字节级一致（JSON 字符串 {"ts": <float>}），
+  # 这样 orchestration 沿用 valve 的 `json.loads(event["value"].to_pylist[0])`
+  # 解析方式也不会炸（裸定时器事件的值是 NullArray，取值会 IndexError）。
+  #
+  # 退出条件（任一即退出，触发自拆）：
+  # ① INPUT done —— orchestration 终态广播 done（保留给未来扩展）
+  # ② INPUT_CLOSED done —— orchestration 退出（当前实际路径：不发消息，通道关闭）
+  # ③ STOP —— 数据流被停止
+  - id: keepalive
+    path: /home/HwHiAiUser/.conda/envs/gosim/bin/python
+    args: -m patrol_nodes.keepalive_node
+    env:
+      PYTHONPATH: /home/HwHiAiUser/.octos/skills/adora-nano-patrol
+    inputs:
+      tick: dora/timer/millis/1000
+      done: patrol_orchestration/done
+    outputs:
+      - tick
+
+  # ---------------------------------------------------------- patrol_orchestration
+  # 巡逻状态机宿主（唯一 import dora 的节点，/§6）：
+  # preflight（8769/8768 healthz、定位分数、配置校验+工具冒烟）
+  # → 逐站：子进程调 nav skill main → 子进程调站任务 skill main
+  # → 归档照片 + 增量写报告 → 站间检查 /tmp/patrol_stop
+  # → 终态写 /tmp/patrol_result.json（main 读它组 envelope）
+  # → 本节点退出 → done 通道关闭（keepalive 收 INPUT_CLOSED 退出，数据流自拆）
+  # （orchestration 不发任何 dora 消息。done 输出只用于关闭信号）
+  # 参数：/tmp/patrol_params.json（run_patrol 的 {from_station?, dry_run?}）
+  # 结果/停止/锁文件路径为 spec 固定值：/tmp/patrol_result.json、
+  # /tmp/patrol_stop、/tmp/patrol.pid（runner.py 的 DEFAULT_LOCK_PATH）。
+  - id: patrol_orchestration
+    path: /home/HwHiAiUser/.conda/envs/gosim/bin/python
+    args: -m patrol_nodes.orchestration
+    env:
+      PYTHONPATH: /home/HwHiAiUser/.octos/skills/adora-nano-patrol
+      # dora run 不把父进程 env 传给节点（valve 同款），
+      # 故 run_patrol 的参数走文件传递（PATROL_TASK_PARAMS env 仅作兜底）
+      PATROL_PARAMS_FILE: /tmp/patrol_params.json
+      # ============ 巡检计划（选手修改面，内嵌在 dataflow yaml）============
+      # 结构同 dataflows/patrol_plan_template.yaml：站序/点位/工具/参数/超时/重试/报告。
+      # 加载优先级：PATROL_PLAN_FILE > 本内嵌计划 > dataflows/patrol_plan_template.yaml。
+      # waypoint 必须是导航栈 waypoints.yaml 里存过的点位名（start 或 point1..point4）。
+      # tool 必须是 tools 段的键；params 原样传给工具（各 skill 自己的参数约定）。
+      # ⚠️ YAML 缩进是语法：改动时保持 2 空格层级，字符串里冒号要加引号。
+      PATROL_PLAN_YAML: |
+        # 工具→skill main 映射：改 main 路径不必重写 skill（键名勿改）
+        tools:
+          navigate_to_waypoint: {skill: adora-nano-navigation, main: /home/HwHiAiUser/.octos/skills/adora-nano-navigation/main}
+          valve_operate_loop:   {skill: adora-nano-valve-operate, main: /home/HwHiAiUser/.octos/skills/adora-nano-valve-operate/main}
+          object_operate_loop:  {skill: adora-nano-object-operate, main: /home/HwHiAiUser/.octos/skills/adora-nano-object-operate/main}
+          meter_detect:         {skill: adora-nano-meter-detect, main: /home/HwHiAiUser/.octos/skills/adora-nano-meter-detect/main}
+
+        timeouts:
+          navigate_s: 700          # 单段导航超时（秒），必须 > nav skill 内部 660s
+          station_default_s: 960   # 站未写 timeout_s 时用它
+          station_max_s: 1800      # 硬上限：任何站的有效超时都不得越过
+          nav_recover_wait_s: 120  # 导航失败确认是瞬态后，等当前 goal 自己出终态的上限
+
+        failure_policy:
+          nav_retries: 1                    # 导航失败重试次数，耗尽即 ABORT 整场
+          station_retries_default: 0        # 全局不兜底重试；各站用 retries 显式配置
+          on_station_exhausted: skip        # 站任务重试耗尽后：skip=记录原因去下一站 | abort=整场停
+          verify_localization_first: false  # 定位分数>0 才出发的预检（默认 true 防盲跑）；已关
+          nav_transient_check: true         # 导航失败先做瞬态确认（同一终态稳定 0.6s 才算真失败）
+
+        report:
+          dir: /home/HwHiAiUser/Pictures/patrol_results   # 报告输出目录
+          archive_photos: true                            # 每站照片/结果文件复制进报告目录
+
+        stations:
+          - station: valve                      # 站名，进报告
+            waypoint: point1
+            tool: valve_operate_loop
+            params: {target_state: open, decision: rule, dry_run: none}
+            timeout_s: 960
+            retries: 1
+            archive:
+              - /tmp/valve_task_result.json
+          - station: meter
+            waypoint: point2
+            tool: meter_detect
+            params: {}
+            retries: 1
+          - station: screwdriver
+            waypoint: point3
+            tool: object_operate_loop
+            params: {dry_run: none}
+            retries: 1
+
+        return_to_start: true                   # 全部站跑完导航回 start
+    inputs:
+      keepalive: keepalive/tick
+    outputs:
+      - done

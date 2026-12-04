@@ -1,0 +1,62 @@
+# ============================================================
+# meter-detect.yaml — 仪表数字与文本识别 dataflow（启动即跑）
+#
+# octos 调 meter_detect 工具 = dora run 本 dataflow：
+# 启动即执行一轮检测（无 HTTP 触发、无常驻），终态后 done 广播
+# → keepalive 退出 → dora run 判 AllInputsClosed 自拆（相机释放，零 pkill）
+#
+# 依赖（orchestration 节点内自动完成）：
+# 1. bridge（8768）——不健康则 stop/start_bridge.sh 自愈
+# 2. 本机 VLM（8789 /detect-meter）——地址见 meter_config.yaml
+# ============================================================
+nodes:
+  - id: keepalive
+    path: /home/HwHiAiUser/.conda/envs/gosim/bin/python
+    args: -m meter_task_nodes.keepalive_node
+    env:
+      PYTHONPATH: /home/HwHiAiUser/.octos/skills/adora-nano-meter-detect
+      # 收 done 消息后退出触发自拆；超时兜底（任务约 2 分钟 + 余量）
+      METER_TASK_KEEPALIVE_S: "5"
+      METER_TASK_KEEPALIVE_TIMEOUT_S: "300"
+    inputs:
+      done: orchestration/done
+    outputs:
+      - tick
+
+  - id: orchestration
+    path: /home/HwHiAiUser/.conda/envs/gosim/bin/python
+    args: -m meter_task_nodes.orchestration
+    env:
+      PYTHONPATH: /home/HwHiAiUser/.octos/skills/adora-nano-meter-detect
+    inputs:
+      keepalive: keepalive/tick
+      capture_result: camera/capture_result
+    outputs:
+      - trigger
+      - done
+
+  - id: camera
+    # 完整复用 adora-nano-valve-operate 的相机节点（含全部的容错机制：
+    # pipeline 缓存、多条件帧质量检查、reboot+helper 子进程自愈、
+    # PreviewServer 持续消费、STOP 优雅关流）——：基于 dora
+    # 开发、能复用就复用现成的。
+    path: /home/HwHiAiUser/.venvs/orbbec-cam/bin/python
+    args: -m valve_task_nodes.camera_node
+    env:
+      PYTHONPATH: /home/HwHiAiUser/.octos/skills/adora-nano-valve-operate:/home/HwHiAiUser/octos-deploy/octos-dora-bridge/bridge
+      PYTHONPATH_OCTOS_CAMERA: /home/HwHiAiUser/octos-deploy/octos-dora-bridge/bridge
+      VALVE_TASK_CAMERA_PYTHON: /home/HwHiAiUser/.venvs/orbbec-cam/bin/python
+      OCTOS_CAMERA_COLOR_FORMAT: BGR
+      OCTOS_CAMERA_OUTPUT_COLOR_FIX: swap_rb
+      OCTOS_CAMERA_GAIN: "4"
+      VALVE_TASK_CAPTURE_DIR: /tmp/meter_task
+      VALVE_TASK_ORBBEC_WARMUP_FRAMES: "45"
+      VALVE_TASK_ORBBEC_TIMEOUT_MS: "5000"
+      VALVE_TASK_ORBBEC_CAPTURE_ATTEMPTS: "30"
+      VALVE_TASK_ORBBEC_REBOOT_WAIT_S: "10"
+      VALVE_TASK_ORBBEC_HELPER_TIMEOUT_S: "60"
+      VALVE_TASK_CAMERA_TIMEOUT_S: "90"
+    inputs:
+      trigger: orchestration/trigger
+    outputs:
+      - capture_result

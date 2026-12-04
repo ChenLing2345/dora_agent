@@ -1,0 +1,37 @@
+#!/bin/bash
+# octos 工具协议适配：调用 meter_detect = 执行 dora run（dataflow 即任务本体）。
+#   前台 dora run → dataflow 启动即跑一轮检测、终态自拆 → 读结果文件 → stdout JSON
+set -u
+
+SKILL_DIR="$(cd "$(dirname "$0")" && pwd)"
+export PYTHONPATH="$SKILL_DIR"
+export PATH="/home/HwHiAiUser/.conda/envs/gosim/bin:$PATH"
+
+DATAFLOW="$SKILL_DIR/dataflows/meter-detect.yaml"
+RESULT_FILE="${METER_TASK_RESULT_FILE:-/tmp/meter_result.json}"
+rm -f "$RESULT_FILE"  # 防读到上一次任务的残留结果
+
+# dora run 前台阻塞：dataflow 启动即跑检测，终态后自拆，dora run 随之退出
+dora run "$DATAFLOW"
+RUN_EXIT=$?
+
+if [ -f "$RESULT_FILE" ]; then
+  /home/HwHiAiUser/.conda/envs/gosim/bin/python3 -c '
+import json, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+state = d.get("state", "FAILED")
+err = d.get("error") or ""
+numbers = d.get("numbers", [])
+texts = d.get("texts", [])
+results_file = d.get("results_file") or ""
+summary = "检测完成：数字 {} 个、文本 {} 条；结果文档={}；机械臂保持在 detect-pose，夹爪已张开".format(
+    len(numbers), len(texts), results_file)
+if state != "DONE":
+    summary = "仪表检测失败" + (("；" + err) if err else "")
+print(json.dumps({"output": summary, "success": state == "DONE",
+                  "detail": d}, ensure_ascii=False))
+' "$RESULT_FILE"
+else
+  echo "{\"output\": \"仪表检测失败：无结果文件（dora run exit=$RUN_EXIT）\", \"success\": false}"
+fi
+exit 0

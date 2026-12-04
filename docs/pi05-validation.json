@@ -1,0 +1,361 @@
+{
+  "physics": "MuJoCo",
+  "planner": "fixture",
+  "demos": {
+    "episodes": 12,
+    "pick_frames": 1221,
+    "place_frames": 904,
+    "train_seeds": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8
+    ],
+    "validation_seeds": [
+      9,
+      10,
+      11
+    ]
+  },
+  "fit": {
+    "training_frames": 497,
+    "validation_frames": 166,
+    "validation_first_seed": 9,
+    "ridge": 0.01,
+    "validation_mae_rad": [
+      0.005817816488750175,
+      0.021554536986989035,
+      0.018583520849169144,
+      0.008936522390800153,
+      0.0001118246158309118,
+      0.06080430695056806
+    ],
+    "updated_parameters": 6150,
+    "method": "native PI0.5 output projection, zero noise, one Euler step"
+  },
+  "closed_loop": [
+    {
+      "run": "pi05-seed24",
+      "controller": "fine-tuned PI0.5",
+      "seed": 24,
+      "status": "BLOCKED",
+      "completed": [
+        "nav_valve",
+        "open_valve",
+        "nav_meter",
+        "read_meter",
+        "nav_screwdriver"
+      ],
+      "barrier_contacts": 0,
+      "actions": {
+        "pick": 120
+      },
+      "forecast_observations": 0,
+      "checks": {
+        "pick_1": {
+          "passed": false,
+          "measurements": {
+            "held_by_two_contact_pads": false,
+            "object_position": [
+              1.7399997355797086,
+              1.4500290888633038,
+              0.5807733028041155
+            ],
+            "camera_tracks_lift": false
+          }
+        }
+      },
+      "initial_gripper": "closed after valve operation"
+    },
+    {
+      "run": "pi05-seed24-open",
+      "controller": "fine-tuned PI0.5",
+      "seed": 24,
+      "status": "SUCCEEDED",
+      "completed": [
+        "nav_valve",
+        "open_valve",
+        "nav_meter",
+        "read_meter",
+        "nav_screwdriver",
+        "pick",
+        "nav_basket",
+        "place",
+        "return_start"
+      ],
+      "barrier_contacts": 0,
+      "actions": {
+        "pick": 68,
+        "place": 8
+      },
+      "forecast_observations": 0,
+      "checks": {
+        "pick_1": {
+          "passed": true,
+          "measurements": {
+            "held_by_two_contact_pads": true,
+            "object_position": [
+              1.657697862461964,
+              1.4338167362621406,
+              0.7073803609611877
+            ],
+            "camera_tracks_lift": true
+          }
+        },
+        "place_1": {
+          "passed": true,
+          "measurements": {
+            "object_inside_basket": true,
+            "object_position": [
+              -1.4035391347094262,
+              -0.354060375326764,
+              0.48096291316980205
+            ],
+            "released": true
+          }
+        },
+        "start_1": {
+          "passed": true,
+          "measurements": {
+            "position_error_m": 0.0002462125134832692,
+            "held": false
+          }
+        }
+      },
+      "initial_gripper": "opened at pick entry"
+    },
+    {
+      "run": "pi05-seed25",
+      "controller": "fine-tuned PI0.5",
+      "seed": 25,
+      "status": "SUCCEEDED",
+      "completed": [
+        "nav_valve",
+        "open_valve",
+        "nav_meter",
+        "read_meter",
+        "nav_screwdriver",
+        "pick",
+        "nav_basket",
+        "place",
+        "return_start"
+      ],
+      "barrier_contacts": 0,
+      "actions": {
+        "pick": 105,
+        "place": 8
+      },
+      "forecast_observations": 0,
+      "checks": {
+        "pick_1": {
+          "passed": true,
+          "measurements": {
+            "held_by_two_contact_pads": true,
+            "object_position": [
+              1.6659323172248472,
+              1.4327672696974882,
+              0.7021190237059184
+            ],
+            "camera_tracks_lift": true
+          }
+        },
+        "place_1": {
+          "passed": true,
+          "measurements": {
+            "object_inside_basket": true,
+            "object_position": [
+              -1.4052839429625485,
+              -0.36841691262381826,
+              0.48096291316944584
+            ],
+            "released": true
+          }
+        },
+        "start_1": {
+          "passed": true,
+          "measurements": {
+            "position_error_m": 0.00029127734497411204,
+            "held": false
+          }
+        }
+      },
+      "initial_gripper": "opened at pick entry"
+    },
+    {
+      "run": "pi05-seed26",
+      "controller": "fine-tuned PI0.5",
+      "seed": 26,
+      "status": "SUCCEEDED",
+      "completed": [
+        "nav_valve",
+        "open_valve",
+        "nav_meter",
+        "read_meter",
+        "nav_screwdriver",
+        "pick",
+        "nav_basket",
+        "place",
+        "return_start"
+      ],
+      "barrier_contacts": 0,
+      "actions": {
+        "pick": 36,
+        "place": 8
+      },
+      "forecast_observations": 0,
+      "checks": {
+        "pick_1": {
+          "passed": true,
+          "measurements": {
+            "held_by_two_contact_pads": true,
+            "object_position": [
+              1.6534619982979695,
+              1.430684246165664,
+              0.7101596681565326
+            ],
+            "camera_tracks_lift": true
+          }
+        },
+        "place_1": {
+          "passed": true,
+          "measurements": {
+            "object_inside_basket": true,
+            "object_position": [
+              -1.4132489604355973,
+              -0.4167139821058974,
+              0.4809629131521614
+            ],
+            "released": true
+          }
+        },
+        "start_1": {
+          "passed": true,
+          "measurements": {
+            "position_error_m": 0.0002605417919197165,
+            "held": false
+          }
+        }
+      },
+      "initial_gripper": "opened at pick entry"
+    }
+  ],
+  "protocol_only": [
+    {
+      "run": "vla",
+      "controller": "scripted protocol fixture, no trained weights",
+      "seed": null,
+      "status": "SUCCEEDED",
+      "completed": [
+        "nav_valve",
+        "open_valve",
+        "nav_meter",
+        "read_meter",
+        "nav_screwdriver",
+        "pick",
+        "nav_basket",
+        "place",
+        "return_start"
+      ],
+      "barrier_contacts": 0,
+      "actions": {
+        "pick": 59,
+        "place": 55
+      },
+      "forecast_observations": 0,
+      "checks": {
+        "pick_1": {
+          "passed": true,
+          "measurements": {
+            "held_by_two_contact_pads": true,
+            "object_position": [
+              1.6390610672859323,
+              1.4354811795688212,
+              0.7170853474953067
+            ],
+            "camera_tracks_lift": true
+          }
+        },
+        "place_1": {
+          "passed": true,
+          "measurements": {
+            "object_inside_basket": true,
+            "object_position": [
+              -1.535473941218691,
+              -0.4119989694723461,
+              0.5580792056147484
+            ],
+            "released": true
+          }
+        },
+        "start_1": {
+          "passed": true,
+          "measurements": {
+            "position_error_m": 0.0002457682009378459,
+            "held": false
+          }
+        }
+      }
+    },
+    {
+      "run": "wam",
+      "controller": "scripted protocol fixture, no trained weights",
+      "seed": null,
+      "status": "SUCCEEDED",
+      "completed": [
+        "nav_valve",
+        "open_valve",
+        "nav_meter",
+        "read_meter",
+        "nav_screwdriver",
+        "pick",
+        "nav_basket",
+        "place",
+        "return_start"
+      ],
+      "barrier_contacts": 0,
+      "actions": {
+        "pick": 59,
+        "place": 55
+      },
+      "forecast_observations": 114,
+      "checks": {
+        "pick_1": {
+          "passed": true,
+          "measurements": {
+            "held_by_two_contact_pads": true,
+            "object_position": [
+              1.6390610672859323,
+              1.4354811795688212,
+              0.7170853474953067
+            ],
+            "camera_tracks_lift": true
+          }
+        },
+        "place_1": {
+          "passed": true,
+          "measurements": {
+            "object_inside_basket": true,
+            "object_position": [
+              -1.535473941218691,
+              -0.4119989694723461,
+              0.5580792056147484
+            ],
+            "released": true
+          }
+        },
+        "start_1": {
+          "passed": true,
+          "measurements": {
+            "position_error_m": 0.0002457682009378459,
+            "held": false
+          }
+        }
+      }
+    }
+  ]
+}

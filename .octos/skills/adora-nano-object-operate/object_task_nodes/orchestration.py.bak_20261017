@@ -1,0 +1,966 @@
+"""Object operate-loop orchestration node: start-on-boot single-pass task.
+
+启动即跑：dataflow 起来即执行一轮可乐识别抓取放置闭环（与 meter/valve
+同架构，spec §4 状态机）。终态后写结果文件 + 广播 done + os._exit
+（dora 原生级联自拆，相机释放）。
+
+无运行时参数（octos 调 object_operate_loop 不传参），配置来自
+object_config.yaml（OBJECT_ROBOT_CONFIG 环境变量优先）。
+"""
+from __future__ import annotations
+
+import json
+import math
+import os
+import queue
+import shutil
+import subprocess
+import threading
+import time
+import urllib.request
+
+from object_task_nodes import grasp_geometry
+
+# NOTE: dora/pyarrow import 下沉到 main_loop（本机无 dora，单测走 FakeTransport）
+
+ARM_JOINT_ORDER = ["shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_roll"]
+CAMERA_TIMEOUT_S = 120.0
+DETECT_TIMEOUT_S = 300.0
+PLAN_TIMEOUT_S = 300.0
+BRIDGE_TIMEOUT_S = 60.0
+DETECT_RETRIES = 2  # 检测为空时的重试次数（合计最多 3 次）
+PARAMS_FILE = "/tmp/object_task_params.json"  # octos wrapper 写入（valve 同机制）
+
+
+class TaskError(Exception):
+    pass
+
+
+def skill_dir() -> str:
+    return os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def find_config() -> str | None:
+    candidates = [
+        os.environ.get("OBJECT_ROBOT_CONFIG"),
+        os.path.expanduser("~/object_config.yaml"),
+        os.path.join(skill_dir(), "object_config.yaml"),
+        os.path.join(os.path.dirname(skill_dir()), "object_config.yaml"),
+    ]
+    for cand in candidates:
+        if cand and os.path.isfile(cand):
+            return cand
+    return None
+
+
+def load_config() -> dict:
+    import yaml
+
+    path = find_config()
+    if not path:
+        return {}
+    try:
+        with open(path, encoding="utf-8") as fh:
+            return yaml.safe_load(fh) or {}
+    except (OSError, ValueError, TypeError):
+        return {}
+
+
+def _env_or_config(config: dict, env_name: str, config_key: str, default: str) -> str:
+    env = os.environ.get(env_name)
+    if env:
+        return env
+    configured = config.get(config_key)
+    if configured:
+        return str(configured)
+    return default
+
+
+def vlm_server(config: dict) -> str:
+    return _env_or_config(config, "OBJECT_SERVER", "vlm_server",
+                          "http://192.168.1.153:8789")
+
+
+def results_dir(config: dict) -> str:
+    return os.path.expanduser(_env_or_config(
+        config, "OBJECT_RESULTS_DIR", "results_dir",
+        os.path.join("~", "Pictures", "object_results")))
+
+
+def bridge_url(config: dict) -> str:
+    return os.environ.get("ARM_BRIDGE_URL", "http://127.0.0.1:8768")
+
+
+def detect_pose_deg(config: dict) -> dict:
+    fallback = {"shoulder_pan": 0.0, "shoulder_lift": -85.0, "elbow_flex": 0.0,
+                "wrist_flex": 85.0, "wrist_roll": 0.0, "gripper": 0.0}
+    pose = dict(fallback)
+    configured = (config.get("arm") or {}).get("detect_pose_deg")
+    if isinstance(configured, dict):
+        pose.update(configured)
+    return pose
+
+
+def initial_joints_rad(config: dict) -> list[float]:
+    pose = detect_pose_deg(config)
+    return [math.radians(float(pose[name])) for name in ARM_JOINT_ORDER]
+
+
+def parse_params(raw: str) -> dict:
+    """OBJECT_TASK_PARAMS（JSON）解析：target_object / dry_run / max_attempts。
+
+    只保留合法键（解析失败/非法值 → 该键缺席，消费方回退 config/默认值）；
+    dry_run 枚举校验（detect/arm/none）；max_attempts 解析处 clamp ≥1
+    （fix round 2 同款语义，参数路径）。
+    """
+    try:
+        parsed = json.loads(raw or "{}")
+    except (json.JSONDecodeError, TypeError, ValueError):
+        parsed = {}
+    if not isinstance(parsed, dict):
+        parsed = {}
+    params = {}
+    target = parsed.get("target_object")
+    if isinstance(target, str) and target.strip():
+        params["target_object"] = target.strip()
+    if parsed.get("dry_run") in ("detect", "arm", "none"):
+        params["dry_run"] = parsed["dry_run"]
+    if isinstance(parsed.get("max_attempts"), (int, float)) and \
+            not isinstance(parsed.get("max_attempts"), bool):
+        params["max_attempts"] = max(1, int(parsed["max_attempts"]))
+    return params
+
+
+def params_from_env() -> dict:
+    """任务参数读取：OBJECT_TASK_PARAMS（JSON env，调试用）> PARAMS_FILE 文件
+    > 默认。octos 工具 wrapper 写入 PARAMS_FILE——dora run 不把父进程 env
+    传给节点（valve 同机制）。"""
+    raw = os.environ.get("OBJECT_TASK_PARAMS")
+    if raw is None:
+        try:
+            with open(PARAMS_FILE, encoding="utf-8") as fh:
+                raw = fh.read()
+        except OSError:
+            raw = "{}"
+    return parse_params(raw)
+
+
+def result_file() -> str:
+    """结果 JSON 路径（写时解析，env 注入在测试/部署时可后设）。"""
+    return os.environ.get("OBJECT_TASK_RESULT_FILE", "/tmp/object_task_result.json")
+
+
+class Transport:
+    """Real transport: HTTP to bridge/VLM, dora messages to camera.
+
+    单测用 FakeTransport 注入（本机无 dora）。
+    """
+
+    def __init__(self, bridge_url: str, vlm_url: str, node):
+        self.bridge_url = bridge_url.rstrip("/")
+        self.vlm_url = vlm_url.rstrip("/")
+        self.node = node
+        self._waiter = MessageWaiter()
+
+    def bridge_tool(self, verb: str, args: dict, timeout_s: float = BRIDGE_TIMEOUT_S) -> dict:
+        payload = json.dumps({"args": args}).encode()
+        req = urllib.request.Request(
+            f"{self.bridge_url}/tools/{verb}", data=payload,
+            headers={"Content-Type": "application/json"}, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+                body = json.loads(resp.read().decode())
+        except Exception as exc:  # noqa: BLE001
+            raise TaskError(f"bridge {verb} failed: {exc}") from exc
+        if not body.get("ok", False):
+            raise TaskError(f"bridge {verb} not ok: {body.get('code')} {body.get('msg')}")
+        return body
+
+    def detect(self, image_path: str, target_object: str | None = None,
+               timeout_s: float = DETECT_TIMEOUT_S) -> dict:
+        """POST /detect-cola（兼容端点），返回 {colas: [...]}。"""
+        import requests
+
+        with open(image_path, "rb") as f:
+            r = requests.post(f"{self.vlm_url}/detect-cola",
+                              files={"file": ("shot.jpg", f, "image/jpeg")},
+                              data={"target_object": target_object or ""},
+                              timeout=timeout_s)
+        r.raise_for_status()
+        return r.json()
+
+    def plan(self, image_path: str, stage: str, detections: list,
+             target_object: str | None = None,
+             timeout_s: float = PLAN_TIMEOUT_S) -> dict:
+        """POST /plan-object-action（multipart 照片 + form stage + form detections）。"""
+        import requests
+
+        with open(image_path, "rb") as f:
+            r = requests.post(
+                f"{self.vlm_url}/plan-object-action",
+                files={"file": ("shot.jpg", f, "image/jpeg")},
+                data={"stage": stage, "detections": json.dumps(detections),
+                      "target_object": target_object or ""},
+                timeout=timeout_s)
+        r.raise_for_status()
+        return r.json()
+
+    def send_message(self, node, output_id: str, payload: dict) -> None:
+        import pyarrow as pa  # 下沉：本机无 dora/pyarrow
+
+        self.node.send_output(output_id, pa.array([json.dumps(payload)]))
+
+    def wait_message(self, channel: str, timeout_s: float,
+                     expected_request_id=None) -> dict:
+        return self._waiter.wait(timeout_s, expected_request_id)
+
+    def deliver(self, event_id: str, payload: dict) -> None:
+        if event_id == "capture_result":
+            self._waiter.put(payload)
+
+
+class MessageWaiter:
+    """Channel waiter (camera capture_result)，按 request_id 匹配。
+
+    不匹配的消息（如迟到的 warmup 响应）直接丢弃，防止串扰
+    （2026-09-14 真机：单槽实现忽略 expected_request_id，warmup 响应
+    迟到被正式 wait 误收 → KeyError: 'image_path'）。
+    """
+
+    def __init__(self):
+        self._q = queue.Queue()
+
+    def put(self, payload: dict) -> None:
+        self._q.put(payload)
+
+    def wait(self, timeout_s: float, expected_request_id=None) -> dict:
+        deadline = time.monotonic() + float(timeout_s)
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TaskError(f"timeout waiting for message after {timeout_s}s")
+            try:
+                payload = self._q.get(timeout=remaining)
+            except queue.Empty:
+                raise TaskError(f"timeout waiting for message after {timeout_s}s")
+            if expected_request_id is None or \
+                    str(payload.get("request_id", "")) == str(expected_request_id):
+                return payload
+            # 不匹配（迟到的其它请求响应）→ 丢弃，继续等
+
+
+def write_result_file(runner: "TaskRunner", path: str) -> str:
+    status = runner.status()
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump(status, fh, ensure_ascii=False, indent=2)
+    return path
+
+
+class TaskRunner:
+    """Executes one object operate pass. All IO goes through the transport."""
+
+    def __init__(self, run_id: str, params: dict, config: dict, transport, logger):
+        self.run_id = run_id
+        self.params = params or {}  # octos 工具参数（target_object/dry_run/max_attempts）
+        self.config = config
+        self.transport = transport
+        self.logger = logger
+        self._status = {"run_id": run_id, "state": "IDLE",
+                        "objects": [], "placed": False, "attempts": 0,
+                        "results_file": None, "image": None, "error": None}
+        self._grasp_width_check = None  # §8.2 闭爪后宽度粗判（VLM 终判的辅助）
+
+    def status(self) -> dict:
+        return dict(self._status)
+
+    def _set_status(self, **fields) -> None:
+        self._status.update(fields)
+
+    # ---- bridge 自愈（与 meter/valve orchestration 同模式） ----
+
+    def _bridge_healthz(self, timeout=2) -> bool:
+        try:
+            with urllib.request.urlopen(
+                    f"{bridge_url(self.config)}/healthz", timeout=timeout) as resp:
+                return json.loads(resp.read().decode()).get("status") == "ok"
+        except Exception:  # noqa: BLE001
+            return False
+
+    def _bridge_state_fresh(self, timeout=5, max_age_s=5.0) -> bool:
+        # bridge_tool 返回整个 body {"ok":..., "data":{...}}，stale 在 data 层
+        try:
+            body = self.transport.bridge_tool("get_state", {}, timeout_s=timeout)
+            data = body.get("data", {}) if isinstance(body, dict) else {}
+        except Exception:  # noqa: BLE001
+            return False
+        if data.get("stale", True):
+            return False
+        return float(data.get("last_age_s", 999)) < max_age_s
+
+    def _restart_bridge(self) -> None:
+        bridge_root = os.environ.get(
+            "OCTOS_DORA_BRIDGE", "/home/HwHiAiUser/octos-deploy/octos-dora-bridge")
+        stop_script = os.path.join(bridge_root, "scripts", "stop_bridge.sh")
+        start_script = os.path.join(bridge_root, "scripts", "start_bridge.sh")
+        if not os.path.isfile(start_script):
+            raise TaskError(f"bridge start script not found: {start_script}")
+        env = os.environ.copy()
+        gosim_bin = os.environ.get(
+            "GOSIM_BIN", "/home/HwHiAiUser/.conda/envs/gosim/bin")
+        env["PATH"] = f"{gosim_bin}:{env.get('PATH', '')}"
+        env["OCTOS_ROBOT"] = os.environ.get("OCTOS_ROBOT", "SO101_1.14x")
+        env["SO101_BRIDGE_MODE"] = os.environ.get(
+            "SO101_BRIDGE_MODE", "SO101_1.14x-hw")
+        env["SO101_DORA_NAME"] = os.environ.get(
+            "SO101_DORA_NAME", "SO101_1.14x")
+        if os.path.isfile(stop_script):
+            subprocess.run(["bash", stop_script], cwd=bridge_root, env=env,
+                           capture_output=True, timeout=60)
+        time.sleep(2)
+        subprocess.Popen(["bash", start_script], cwd=bridge_root, env=env,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         start_new_session=True)
+        deadline = time.monotonic() + 180
+        while time.monotonic() < deadline:
+            if self._bridge_healthz() and self._bridge_state_fresh():
+                self.logger.log("bridge restarted healthy")
+                return
+            time.sleep(3)
+        raise TaskError("bridge 重启后未在 180s 内恢复健康")
+
+    def _ensure_bridge_ready(self) -> None:
+        if os.environ.get("OBJECT_SKIP_BRIDGE_CHECK") == "1":
+            self.logger.log("bridge check skipped")
+        elif not (self._bridge_healthz() and self._bridge_state_fresh()):
+            self.logger.log("bridge unhealthy, restarting")
+            self._restart_bridge()
+        # §8.3（Ruling 13）：estop 安全门——与自愈开关无关，每轮运行前必查
+        if self._extract_estopped(self.transport.bridge_tool("get_state", {})):
+            raise TaskError("estop engaged, refusing to run")
+
+    # ---- 运动 ----
+
+    def _move_joints(self, joints: list[float]) -> None:
+        self.transport.bridge_tool(
+            "vendor.moveit.arm.move_to_joint_state",
+            {"joints": joints, "control_source": "octos"})
+
+    def _open_gripper(self) -> None:
+        self.transport.bridge_tool("vendor.moveit.arm.gripper.open", {})
+
+    def _close_gripper(self) -> dict:
+        """闭爪到目标宽度 + 实测宽度粗判（spec §8.2）。
+
+        目标宽度 = config 的 grasp_close_width_m（⚠️ 命令宽度 ≠ 物理
+        间隙：现场标定命令 8mm = 轻微压住 3cm 盖，2026-09-15 实测
+        10mm 才刚好贴住——后端线性换算 + 旋转动片，不能从盖径推导）。
+        闭爪后读 get_state 的夹爪宽度，与目标差 >0.01m 记夹持异常
+        （仅日志/辅助信号，VLM 拍照是终判）。
+        返回 {"target_m", "actual_m", "ok"} 供 VERIFY_GRASP 辅助参考。
+
+        ⚠️ bridge 接口：带宽度闭爪是 vendor.moveit.arm.gripper.set
+        （参数名 width，单位米）；gripper.close 是无参全闭（坑 37，
+        2026-09-15 真机 INVALID_PARAMS 暴露）。
+        """
+        width_m = float((self.config.get("arm") or {}).get(
+            "grasp_close_width_m", 0.008))
+        # ⚠️ bridge 动词精确 kwargs 匹配：gripper.set 只认 width，
+        # 多传 control_source 会 INVALID_PARAMS（两次
+        # 失败：close+width_m、set+control_source 各卡一次）
+        self.transport.bridge_tool(
+            "vendor.moveit.arm.gripper.set",
+            {"width": width_m})
+        actual = self._read_gripper_width()
+        if (actual is None or abs(actual - width_m) > 0.01):
+            # 瞬态丢失自愈（/31 同族：bridge 长跑后 zenoh 链路老化，
+            # 命令可能被吞掉—— 巡检：set 返回 ok 但夹爪纹丝
+            # 不动、状态保持 0.085）：等一个状态刷新周期后重发一次。
+            time.sleep(1.0)
+            self.transport.bridge_tool(
+                "vendor.moveit.arm.gripper.set",
+                {"width": width_m})
+            actual = self._read_gripper_width()
+        ok = actual is not None and abs(actual - width_m) <= 0.01
+        self._grasp_width_check = {"target_m": width_m, "actual_m": actual,
+                                   "ok": ok}
+        if ok:
+            self.logger.log("gripper width ok (rough check)",
+                            target_m=width_m, actual_m=actual)
+        else:
+            self.logger.log("gripper width off target (rough check)",
+                            target_m=width_m, actual_m=actual)
+        return self._grasp_width_check
+
+    def _read_gripper_width(self) -> float | None:
+        """实测夹爪宽度：get_state 的 data.stream.gripper_width（坑 26 同层）。"""
+        payload = self.transport.bridge_tool("get_state", {})
+        if not isinstance(payload, dict):
+            return None
+        data = payload.get("data", payload)
+        if isinstance(data, dict):
+            stream = data.get("stream")
+            if isinstance(stream, dict) and \
+                    isinstance(stream.get("gripper_width"), (int, float)):
+                return float(stream["gripper_width"])
+            if isinstance(data.get("gripper_width"), (int, float)):
+                return float(data["gripper_width"])
+        return None
+
+    def _move_locked(self, position) -> None:
+        """锁定 wrist_roll 的关节空间运动到 position（valve 方案 A 复用）。
+
+        DE IK（move_to_pose）对 roll 无约束——2026-09-14 真机两次失败：
+        恒等四元数 → roll 大幅扭转；FK 四元数 → 仍控制不住。改为
+        solve_press_joints 解前 4 关节（roll 锁定当前值）+ joint-state 执行。
+        """
+        joints = grasp_geometry.solve_locked_roll_joints(
+            self._extract_joint_positions(
+                self.transport.bridge_tool("get_state", {}, timeout_s=3)),
+            position,
+            self._geometry_paths()[0])
+        self._move_joints(joints)
+
+    def _start_cam_windows(self) -> None:
+        """run 开始时在 20T 本地屏幕弹相机窗口（valve/meter 同机制）。
+
+        ffplay 观众连 camera 节点的 PreviewServer(:8082/cam.mjpg) →
+        camera 节点开始持续取帧：相机在机械扰动前起流、运动期坏帧被
+        持续消费（2026-09-14 真机对照：valve 有观众 2 次成功，meter
+        无观众 6 次平场）。窗口只是调试辅助，失败不阻断任务。
+        """
+        display = os.environ.get("VALVE_TASK_DISPLAY", ":0")
+        env = dict(os.environ, DISPLAY=display)
+        self._cam_procs = []
+        try:
+            subprocess.run(["pkill", "-f", "ffplay.*cam.mjpg"], check=False,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            self._cam_procs.append(subprocess.Popen(
+                ["ffplay", "-loglevel", "error", "-window_title", "WristCam",
+                 "-fflags", "nobuffer", "-x", "640",
+                 "http://127.0.0.1:8082/cam.mjpg"],
+                env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                start_new_session=True))
+        except Exception as exc:  # noqa: BLE001
+            self.logger.log("cam window open failed", error=str(exc))
+
+    def _stop_cam_windows(self) -> None:
+        """run 结束（成功/失败/异常）关闭相机窗口（回收句柄防僵尸进程）。"""
+        for proc in getattr(self, "_cam_procs", []):
+            try:
+                proc.terminate()
+            except Exception:  # noqa: BLE001
+                pass
+        for proc in getattr(self, "_cam_procs", []):
+            try:
+                proc.wait(timeout=3)
+            except Exception:  # noqa: BLE001
+                pass
+        try:
+            subprocess.run(["pkill", "-f", "ffplay.*cam.mjpg"], check=False,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except Exception as exc:  # noqa: BLE001
+            self.logger.log("cam window close failed", error=str(exc))
+
+    def _wait_settle(self) -> None:
+        """运动后固定驻留再起流，与 valve/meter 的 capture_settle_s 同机制。
+
+        move_to_joint_state 返回后立即起流会撞上运动刚结束的线材应力/供电
+        波动 → USB 起流数据错乱、彩色流平场（2026-09-14 真机排查结论）。
+        """
+        settle_s = float((self.config.get("arm") or {}).get("capture_settle_s", 5.0))
+        if settle_s > 0:
+            self.logger.log("settling before capture", seconds=settle_s)
+            time.sleep(settle_s)
+
+    # ---- 采集 ----
+
+    def _capture(self) -> dict:
+        # 照片直存结果目录（object_latest.jpg 覆盖式，无 /tmp 中转）
+        out = os.path.join(results_dir(self.config), "object_latest.jpg")
+        self.transport.send_message(None, "trigger",
+                                    {"request_id": self.run_id, "out": out})
+        result = self.transport.wait_message(
+            "capture_result", CAMERA_TIMEOUT_S, self.run_id)
+        if "error" in result:
+            raise TaskError(f"camera error: {result['error']}")
+        return result
+
+    def _archive(self, cap: dict) -> str:
+        """相机照片归档到结果目录（object_latest.jpg 覆盖式，meter 同逻辑）。"""
+        image_path = cap["image_path"]
+        out_dir = results_dir(self.config)
+        archived = os.path.join(out_dir, "object_latest.jpg")
+        os.makedirs(os.path.dirname(archived), exist_ok=True)
+        shutil.copyfile(image_path, archived)
+        return archived
+
+    def _archive_annotated(self, detection: dict) -> None:
+        """检测响应带标注图时归档到结果目录（object_latest_annotated.jpg
+        覆盖式，valve 标注惯例）。
+
+        跨机部署（skill 在 20T、8789 服务在本机）优先用响应内嵌的
+        annotated_b64（base64）——annotated 路径是本机 /tmp 路径，在
+        20T 上 isfile 恒 False 会静默丢失（2026-09-15 真机实锤）；
+        annotated 路径仅在同机部署时兜底。
+        """
+        out_dir = results_dir(self.config)
+        annotated_dst = os.path.join(out_dir, "object_latest_annotated.jpg")
+        annotated_b64 = detection.get("annotated_b64")
+        if annotated_b64:
+            import base64
+
+            os.makedirs(os.path.dirname(annotated_dst), exist_ok=True)
+            with open(annotated_dst, "wb") as fh:
+                fh.write(base64.b64decode(annotated_b64))
+            return
+        annotated_src = detection.get("annotated")
+        if not annotated_src or not os.path.isfile(str(annotated_src)):
+            return
+        os.makedirs(os.path.dirname(annotated_dst), exist_ok=True)
+        shutil.copyfile(str(annotated_src), annotated_dst)
+
+    def _archive_capture_as(self, cap: dict, name: str) -> None:
+        """归档一次采集照片为指定文件名（覆盖式，调试观察用）。
+
+        verify 照片此前不归档、互相覆盖在 /tmp——抓取失败时看不到现场
+        画面（2026-09-15 真机：attempt 2 闭爪 0.028 但 VLM 判 not_grasped，
+        无照片可查）。失败静默，不阻断闭环。
+        """
+        try:
+            src = cap.get("image_path")
+            if not src or not os.path.isfile(str(src)):
+                return
+            dst = os.path.join(results_dir(self.config), name)
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            shutil.copyfile(str(src), dst)
+        except OSError:
+            pass
+
+    def _mark_grasp_point_on_annotated(self, point: list) -> None:
+        """把 VLM 选的抓取点画到标注图上（object_latest_annotated.jpg
+        覆盖保存，valve 深度图同款三层矩形+十字）——标注图在检测阶段
+        生成时只有 bbox，抓取点决策在之后，此处补画供现场核对
+        （2026-09-15 现场反馈）。任何失败静默，不阻断闭环。"""
+        try:
+            import cv2
+        except ImportError:
+            return
+        path = os.path.join(results_dir(self.config),
+                            "object_latest_annotated.jpg")
+        if not os.path.isfile(path):
+            return
+        img = cv2.imread(path)
+        if img is None:
+            return
+        u, v = int(point[0]), int(point[1])
+        for size, color in ((30, (255, 255, 255)), (15, (0, 255, 255)),
+                            (5, (0, 0, 255))):
+            half = size // 2
+            x0, y0 = max(0, u - half), max(0, v - half)
+            x1, y1 = min(img.shape[1] - 1, u + half), \
+                min(img.shape[0] - 1, v + half)
+            cv2.rectangle(img, (x0, y0), (x1, y1), color, 1)
+        cv2.drawMarker(img, (u, v), (0, 0, 255),
+                       markerType=cv2.MARKER_CROSS, markerSize=16,
+                       thickness=2)
+        try:
+            cv2.imwrite(path, img)
+        except cv2.error:
+            pass
+
+    # ---- 检测 ----
+
+    def _target_object(self) -> str:
+        """检测类别：octos 参数 > config > 默认 screwdriver。"""
+        return (self.params.get("target_object")
+                or (self.config.get("task") or {}).get("target_object")
+                or "screwdriver")
+
+    def _is_screwdriver_task(self) -> bool:
+        return self._target_object().strip().lower() in {
+            "screwdriver", "driver", "螺丝刀"}
+
+    def _extract_objects(self, detection: dict) -> list[dict]:
+        """/detect-cola 返回 {colas: [...]}（bbox_px 像素框）；objects 直传容错。
+
+        Ruling 1：/detect-cola 输出缺 upright 字段，此处默认 True；class
+        缺省用 target_object（params > config > screwdriver）。
+        """
+        if not isinstance(detection, dict):
+            return []
+        if isinstance(detection.get("objects"), list):
+            return [dict(o) for o in detection["objects"]]
+        target = self._target_object()
+        objects = []
+        for c in detection.get("colas") or []:
+            if not isinstance(c, dict):
+                continue
+            bbox = c.get("bbox_px") or c.get("bbox")
+            objects.append({
+                "class": c.get("class", target),
+                "bbox": bbox,
+                "upright": c.get("upright", True),
+            })
+        return objects
+
+    def _detect_objects(self) -> tuple[dict, list[dict], str]:
+        """CAPTURING → DETECTING：拍照 + /detect-cola，为空最多重试 DETECT_RETRIES 次。
+
+        返回 (最后采集 payload, 目标列表, 归档照片路径)。
+        """
+        target = self._target_object()
+        for attempt in range(DETECT_RETRIES + 1):
+            self._set_status(state="CAPTURING")
+            cap = self._capture()
+            archived = self._archive(cap)
+            self._set_status(state="DETECTING")
+            detection = self.transport.detect(archived, target_object=target)
+            objects = self._extract_objects(detection)
+            if objects:
+                self._archive_annotated(detection)
+                self.logger.log("detected", objects=len(objects), target=target)
+                return cap, objects, archived
+            self.logger.log("detect empty, retrying", attempt=attempt + 1,
+                            target=target)
+        raise TaskError(f"no object detected after {DETECT_RETRIES} retries "
+                        f"(target={target})")
+
+    # ---- 抓取规划（GRASP_PLANNING） ----
+
+    def _extract_estopped(self, payload: dict) -> bool:
+        """get_state 的 estopped 在 data.stream 层（2026-09-14 实测 20T bridge）。
+
+        字段缺失 → fail-open 并告警（宁可运行也不误判阻断，由 bridge 自身
+        安全机制兜底）。
+        """
+        if not isinstance(payload, dict):
+            self.logger.log("estop field missing (fail-open), non-dict payload")
+            return False
+        data = payload.get("data", payload)
+        if isinstance(data, dict):
+            stream = data.get("stream")
+            if isinstance(stream, dict) and isinstance(stream.get("estopped"), bool):
+                return stream["estopped"]
+            if isinstance(data.get("estopped"), bool):
+                return data["estopped"]
+        self.logger.log("estop field missing (fail-open), assuming not estopped")
+        return False
+
+    @staticmethod
+    def _extract_joint_positions(payload: dict) -> list[float]:
+        """真实 bridge 的 joint_positions 在 data.stream 层（坑 26）。
+
+        按 data.joint_positions 直接取会恒得默认零位 → FK 恒零位姿态，
+        3D 点差 0.27m。
+        """
+        candidates = []
+        if isinstance(payload, dict):
+            data = payload.get("data", payload)
+            if isinstance(data, dict):
+                stream = data.get("stream")
+                if isinstance(stream, dict):
+                    candidates.append(stream.get("joint_positions"))
+                candidates.append(data.get("joint_positions"))
+            candidates.append(payload.get("joint_positions"))
+        for cand in candidates:
+            if isinstance(cand, (list, tuple)):
+                return [float(v) for v in cand]
+        return [0.0] * 5
+
+    def _geometry_paths(self) -> tuple[str, str]:
+        """FK 模型与手眼标定路径（compute_grasp_target 入参）。
+
+        object-task.yaml 未注入时回退 valve 同名环境变量（几何链路复用
+        valve 标定）；全空则走 grasp_geometry 的纯数学路径（本机单测）。
+        """
+        cfg = self.config.get("arm") or {}
+        model = (cfg.get("model_xml_path")
+                 or os.environ.get("OBJECT_TASK_MODEL_XML")
+                 or os.environ.get("VALVE_MODEL_XML")
+                 or "")
+        hand_eye = (cfg.get("hand_eye_json_path")
+                    or os.environ.get("OBJECT_TASK_HAND_EYE")
+                    or os.environ.get("VALVE_HAND_EYE_FILE")
+                    or "")
+        return model, hand_eye
+
+    def _plan_action(self, stage: str, objects: list, cap: dict) -> dict:
+        """POST /plan-object-action（照片 + stage + detections）→ 动作决策。
+
+        VLM 只给语义/像素级决策（grasp_at+point / grasped / placed 等），
+        3D 全部走 grasp_geometry 深度几何链。
+        """
+        return self.transport.plan(
+            cap["image_path"], stage, objects,
+            target_object=self._target_object())
+
+    def _compute_grasp_target(self, point: list, cap: dict) -> dict:
+        """像素抓取点 → 抓取中心/接近点/姿态（grasp_geometry 全几何链）。
+
+        瓶盖直径来自 config 的 arm.cap_width_m（现场实测 3cm，VLM 量
+        盖径已弃用——同一瓶盖量出 13~41.5mm 乱跳，2026-09-15）。
+        """
+        model_xml, hand_eye = self._geometry_paths()
+        joints = self._extract_joint_positions(
+            self.transport.bridge_tool("get_state", {}))
+        arm = self.config.get("arm") or {}
+        target = grasp_geometry.compute_grasp_target(
+            pick_px=[float(point[0]), float(point[1])],
+            depth_npy_path=cap.get("depth_path", ""),
+            intrinsics=cap.get("intrinsics") or {},
+            joint_positions=joints,
+            model_xml_path=model_xml,
+            hand_eye_json_path=hand_eye,
+            grasp_center_offset_m=float(arm.get("grasp_center_offset_m", 0.018)),
+            approach_clearance_m=float(arm.get("approach_clearance_m", 0.08)),
+            lateral_offset_m=float(arm.get("approach_lateral_offset_m", 0.0)),
+            cap_width_m=float(arm.get("cap_width_m", 0.0)),
+            pinch_cal_radius_m=float(arm.get("pinch_cal_radius_m", 0.033)),
+            z_offset_m=float(arm.get("z_offset_m", 0.0)),
+            # 深度调试图（valve 同款，复用）：结果目录出 latest_depth.jpg
+            # + latest_depth_overlay.jpg，标定抓取点观察用
+            rgb_image_path=cap.get("image_path", ""),
+            debug_output_dir=results_dir(self.config),
+        )
+        self.logger.log(
+            "grasp target computed",
+            surface_position=[round(v, 4) for v in target["surface_position"]],
+            grasp_position=[round(v, 4) for v in target["grasp_position"]],
+            approach_position=[round(v, 4) for v in target["approach_position"]],
+            lateral_m=float(arm.get("approach_lateral_offset_m", 0.0)),
+            cap_width_m=float(arm.get("cap_width_m", 0.0)),
+            close_width_m=float((self.config.get("arm") or {}).get(
+                "grasp_close_width_m", 0.008)),
+            rpy=[round(v, 4) for v in target.get("rpy", [])])
+        return target
+
+    def _basket_positions(self) -> dict:
+        """篮子位姿与上方预接近点（落点上方 + approach_clearance_m，spec §4）。"""
+        task = self.config.get("task") or {}
+        bp = task.get("basket_pose") or {}
+        x = float(bp.get("x", 0.35))
+        y = float(bp.get("y", -0.25))
+        z = float(bp.get("z", 0.15))
+        clearance = float((self.config.get("arm") or {}).get(
+            "approach_clearance_m", 0.08))
+        return {"above": [x, y, z + clearance], "pose": [x, y, z]}
+
+    # ---- 终态自拆（dora 原生，与 valve/meter 同模式） ----
+
+    def _release_dataflow(self) -> None:
+        if os.environ.get("OBJECT_TASK_RELEASE") == "0":
+            self.logger.log("release skipped (OBJECT_TASK_RELEASE=0)")
+            return
+        delay_s = float(os.environ.get("OBJECT_TASK_RELEASE_DELAY_S", "5.0"))
+        self.logger.log("releasing dataflow", delay_s=delay_s)
+        time.sleep(delay_s)
+        # runner 线程里 sys.exit 只退线程，必须 os._exit 杀整个进程
+        os._exit(0)
+
+    # ---- 主流程 ----
+
+    def _run(self) -> None:
+        try:
+            self._ensure_bridge_ready()
+            # ffplay 观众先连上 camera 节点的 PreviewServer：相机在机械扰动
+            # 前起流并被持续消费（valve/meter 同机制）
+            self._start_cam_windows()
+            # 与 valve/meter 的 MOVING_TO_DETECT 顺序一致：先开爪再运动。
+            # 开爪在起流前，起流后不再有机械扰动（扰动窗口内起流会平场）
+            self._set_status(state="MOVING_TO_DETECT")
+            self.logger.log("opening gripper")
+            self._open_gripper()
+            self.logger.log("moving to detect pose")
+            self._move_joints(initial_joints_rad(self.config))
+            self._wait_settle()
+            # ---- 检测阶段（CAPTURING → DETECTING） ----
+            cap, objects, archived = self._detect_objects()
+            self._set_status(state="DETECTED", objects=objects,
+                             image=archived, results_file=archived)
+            self.logger.log("detect phase done", objects=len(objects),
+                            image=archived)
+            # ---- dry_run=detect：检测完成即止（不抓取）。MOVING_TO_DETECT 的
+            # detect-pose 运动在检测阶段之前，始终执行（与 valve 的
+            # dry_run=arm 语义一致：运动到检测位永远执行） ----
+            if self.params.get("dry_run") == "detect":
+                self._set_status(state="DONE", placed=False, attempts=0,
+                                 error=None)
+                self.logger.log("task done (dry_run=detect)",
+                                objects=len(objects))
+                return
+            # ---- 抓取/放置循环（：attempt 共享抓取与放置重试预算） ----
+            # clamp ≥1：max_attempts≤0 时外循环不执行会假 DONE（全程没抓取）；
+            # 优先级 octos 参数 > config > 默认
+            max_attempts = max(1, int(self.params.get(
+                "max_attempts", (self.config.get("task") or {}).get(
+                    "max_attempts", 3))))
+            lift_height_m = float((self.config.get("arm") or {}).get(
+                "lift_height_m", 0.15))
+            attempts = 1
+            placed = False
+            while attempts <= max_attempts:
+                # ---- 抓取阶段 ----
+                # GRASP_PLANNING：首尝试复用检测帧；重试时重拍（场景可能已变）
+                if attempts > 1:
+                    cap = self._capture()
+                self._set_status(state="GRASP_PLANNING", attempts=attempts)
+                plan = self._plan_action("grasp_planning", objects, cap)
+                if plan.get("action") != "grasp_at" or \
+                        not isinstance(plan.get("point"), (list, tuple)) or \
+                        len(plan.get("point") or []) < 2:
+                    self.logger.log("no grasp target from plan",
+                                    action=plan.get("action"),
+                                    attempts=attempts)
+                    if attempts >= max_attempts:
+                        raise TaskError(f"max_attempts ({max_attempts}) "
+                                        f"exceeded: no grasp point")
+                    attempts += 1
+                    continue
+                self._mark_grasp_point_on_annotated(plan["point"])
+                grasp_target = self._compute_grasp_target(plan["point"], cap)
+                self._set_status(state="APPROACHING")
+                self._move_locked(grasp_target["approach_position"])
+                self._set_status(state="GRASPING")
+                self._move_locked(grasp_target["grasp_position"])
+                self._close_gripper()
+                # ---- VERIFY_GRASP：拍照请 VLM 判断罐已离桌 ----
+                self._set_status(state="VERIFY_GRASP")
+                verify_cap = self._capture()
+                self._archive_capture_as(
+                    verify_cap, "object_verify_grasp.jpg")
+                verdict = self._plan_action("verify_grasp", objects,
+                                            verify_cap)
+                # §8.2 宽度粗判作为辅助信号（VLM 是终判，不据此单独重试）
+                width_check = self._grasp_width_check or {}
+                self.logger.log("verify_grasp width auxiliary",
+                                width_ok=width_check.get("ok"),
+                                target_m=width_check.get("target_m"),
+                                actual_m=width_check.get("actual_m"))
+                if verdict.get("action") != "grasped":
+                    self.logger.log("grasp not verified, returning",
+                                    attempts=attempts)
+                    # RETURNING：先开爪再回 detect-pose（照片不被夹爪遮挡，
+                    # valve 同款），随后 attempt+1 从 GRASP_PLANNING 重试
+                    self._set_status(state="RETURNING")
+                    self._open_gripper()
+                    self._move_joints(initial_joints_rad(self.config))
+                    if attempts >= max_attempts:
+                        raise TaskError(f"max_attempts ({max_attempts}) "
+                                        f"exceeded: grasp not verified")
+                    attempts += 1
+                    continue
+                # ---- dry_run=arm：抓取验证成功即止（不放置、不提篮子） ----
+                if self.params.get("dry_run") == "arm":
+                    self._set_status(state="DONE", placed=False,
+                                     attempts=attempts, error=None)
+                    self.logger.log("task done (dry_run=arm)",
+                                    attempts=attempts)
+                    return
+                # ---- 放置阶段（抓取后执行一次提起；
+                # 放置失败仅重试放置，attempt 共享预算） ----
+                self._set_status(state="LIFTING")
+                gx, gy, gz = grasp_target["grasp_position"]
+                self._move_locked([gx, gy, gz + lift_height_m])
+                while attempts <= max_attempts:
+                    self._set_status(state="MOVING_TO_BASKET",
+                                     attempts=attempts)
+                    basket = self._basket_positions()
+                    # 篮子移动同样保持腕部朝向（rpy）：恒等四元数会让
+                    # IK 扭转 wrist_roll
+                    self._move_locked(basket["above"])
+                    self._move_locked(basket["pose"])
+                    self._set_status(state="RELEASING")
+                    self._open_gripper()
+                    self._set_status(state="VERIFY_PLACE")
+                    place_cap = self._capture()
+                    self._archive_capture_as(
+                        place_cap, "object_verify_place.jpg")
+                    verdict = self._plan_action("verify_place", objects,
+                                                place_cap)
+                    if verdict.get("action") == "placed":
+                        placed = True
+                        break
+                    self.logger.log("place not verified, retrying",
+                                    attempts=attempts)
+                    if attempts >= max_attempts:
+                        raise TaskError(f"max_attempts ({max_attempts}) "
+                                        f"exceeded: place not verified")
+                    attempts += 1
+                if placed:
+                    break
+            # ---- 终态 ----
+            # （放置循环仅经 placed-break 或超限 raise 退出，placed 必为 True）
+            self._set_status(state="DONE", placed=True, attempts=attempts,
+                             objects=objects, image=archived,
+                             results_file=archived, error=None)
+            self.logger.log("task done", attempts=attempts,
+                            objects=len(objects), results_file=archived)
+        except Exception as exc:  # noqa: BLE001
+            self._set_status(state="FAILED", error=f"{type(exc).__name__}: {exc}")
+            self.logger.log("task failed", error=str(exc))
+        finally:
+            self._stop_cam_windows()
+            write_result_file(self, result_file())
+            try:
+                self.transport.send_message(None, "done", {
+                    "run_id": self.run_id, "state": self._status["state"]})
+            except Exception:  # noqa: BLE001
+                pass
+            self._release_dataflow()
+
+
+class RunLogger:
+    """Minimal line logger (valve logutil 的轻量替代，写 stdout + 文件)。"""
+
+    def __init__(self, run_id: str, base: str | None = None):
+        self.run_id = run_id
+        self.path = None
+        if base:
+            os.makedirs(base, exist_ok=True)
+            self.path = os.path.join(base, "run.log")
+
+    def log(self, event: str, **fields) -> None:
+        if fields:
+            line = f"[object-task][{self.run_id}][{event}] " + \
+                " ".join(f"{k}={v}" for k, v in fields.items())
+        else:
+            line = f"[object-task][{self.run_id}][{event}]"
+        print(line, flush=True)
+        if self.path:
+            with open(self.path, "a", encoding="utf-8") as fh:
+                fh.write(line + "\n")
+
+
+def new_run_id() -> str:
+    import uuid
+
+    return uuid.uuid4().hex[:24]
+
+
+def main_loop(node) -> None:
+    config = load_config()
+    run_id = new_run_id()
+    params = params_from_env()
+    logger = RunLogger(run_id)
+    logger.log("run accepted (start-on-boot)", params=params)
+    transport = Transport(bridge_url(config), vlm_server(config), node)
+    runner = TaskRunner(run_id, params, config, transport, logger)
+    threading.Thread(target=runner._run, daemon=True).start()
+    for event in node:
+        if event["type"] != "INPUT":
+            continue
+        payload = json.loads(event["value"].to_pylist()[0])
+        runner.transport.deliver(event["id"], payload)
+    # 正常流程走不到这里（runner 终态后 os._exit）；输入源关闭等异常兜底
+    os._exit(1)
+
+
+def main() -> None:
+    from dora import Node  # 下沉：本机无 dora
+
+    main_loop(Node("orchestration"))
+
+
+if __name__ == "__main__":
+    main()

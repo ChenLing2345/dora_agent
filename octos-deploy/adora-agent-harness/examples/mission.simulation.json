@@ -1,0 +1,194 @@
+{
+  "id": "exhibition-mission",
+  "goal": "从起点出发，打开阀门、读取仪表、抓取螺丝刀放进篮子，返回起点并恢复机械臂和腕部。",
+  "robot_id": "sim-adora",
+  "steps": [
+    {
+      "id": "nav_valve",
+      "tool": "navigate_to_waypoint",
+      "args": {
+        "waypoint": "point1"
+      },
+      "requires": [],
+      "evidence": [
+        "localization",
+        "controller"
+      ],
+      "max_attempts": 3,
+      "recoveries": [
+        "wait_for_clearance",
+        "relocalize_base",
+        "recover_payload"
+      ]
+    },
+    {
+      "id": "open_valve",
+      "tool": "valve_operate_loop",
+      "args": {
+        "target_state": "open"
+      },
+      "requires": [
+        "nav_valve"
+      ],
+      "evidence": [
+        "camera",
+        "joint_feedback"
+      ],
+      "max_attempts": 3,
+      "recoveries": [
+        "reobserve",
+        "change_view",
+        "relocalize_target",
+        "change_approach",
+        "wait_tracking"
+      ]
+    },
+    {
+      "id": "nav_meter",
+      "tool": "navigate_to_waypoint",
+      "args": {
+        "waypoint": "point2"
+      },
+      "requires": [
+        "open_valve"
+      ],
+      "evidence": [
+        "localization",
+        "controller"
+      ],
+      "max_attempts": 3,
+      "recoveries": [
+        "wait_for_clearance",
+        "relocalize_base",
+        "recover_payload"
+      ]
+    },
+    {
+      "id": "read_meter",
+      "tool": "meter_detect",
+      "args": {},
+      "requires": [
+        "nav_meter"
+      ],
+      "evidence": [
+        "camera",
+        "reading"
+      ],
+      "max_attempts": 3,
+      "recoveries": [
+        "reobserve"
+      ]
+    },
+    {
+      "id": "nav_screwdriver",
+      "tool": "navigate_to_waypoint",
+      "args": {
+        "waypoint": "point3"
+      },
+      "requires": [
+        "read_meter"
+      ],
+      "evidence": [
+        "localization",
+        "controller"
+      ],
+      "max_attempts": 3,
+      "recoveries": [
+        "wait_for_clearance",
+        "relocalize_base",
+        "recover_payload"
+      ]
+    },
+    {
+      "id": "pick",
+      "tool": "object_operate_loop",
+      "args": {
+        "phase": "pick",
+        "target_object": "screwdriver"
+      },
+      "requires": [
+        "nav_screwdriver"
+      ],
+      "evidence": [
+        "camera",
+        "joint_feedback",
+        "retention"
+      ],
+      "max_attempts": 3,
+      "recoveries": [
+        "reobserve",
+        "change_view",
+        "relocalize_target",
+        "change_approach",
+        "wait_tracking",
+        "reopen_regrasp"
+      ]
+    },
+    {
+      "id": "nav_basket",
+      "tool": "navigate_to_waypoint",
+      "args": {
+        "waypoint": "point4"
+      },
+      "requires": [
+        "pick"
+      ],
+      "evidence": [
+        "localization",
+        "controller"
+      ],
+      "max_attempts": 3,
+      "recoveries": [
+        "wait_for_clearance",
+        "relocalize_base",
+        "recover_payload"
+      ]
+    },
+    {
+      "id": "place",
+      "tool": "object_operate_loop",
+      "args": {
+        "phase": "place",
+        "target_object": "screwdriver"
+      },
+      "requires": [
+        "nav_basket"
+      ],
+      "evidence": [
+        "camera",
+        "joint_feedback"
+      ],
+      "max_attempts": 3,
+      "recoveries": [
+        "reobserve"
+      ]
+    },
+    {
+      "id": "return_start",
+      "tool": "navigate_to_waypoint",
+      "args": {
+        "waypoint": "start"
+      },
+      "requires": [
+        "place"
+      ],
+      "evidence": [
+        "localization",
+        "controller"
+      ],
+      "max_attempts": 3,
+      "recoveries": [
+        "wait_for_clearance",
+        "relocalize_base",
+        "recover_payload"
+      ]
+    }
+  ],
+  "mode": "simulation",
+  "max_turns": 60,
+  "deadline_s": 1800,
+  "evidence_max_age_s": 5,
+  "restore_evidence": [
+    "joint_feedback"
+  ]
+}

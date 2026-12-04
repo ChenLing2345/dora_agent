@@ -1,0 +1,13 @@
+Metadata-Version: 2.4
+Name: dora-moveit
+Version: 0.1.0
+Summary: Robot motion planning library for the dora-rs dataflow framework
+License: MIT
+Requires-Python: >=3.9
+Requires-Dist: dora-rs>=0.3.0
+Requires-Dist: numpy>=1.20.0
+Requires-Dist: pyarrow>=10.0.0
+Requires-Dist: scipy>=1.7.0
+Provides-Extra: dev
+Requires-Dist: pytest>=7.0; extra == "dev"
+Requires-Dist: ruff>=0.9.0; extra == "dev"

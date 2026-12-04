@@ -1,0 +1,40 @@
+{
+  "T_cam_in_wrist": {
+    "rpy": [
+      2.5847,
+      -0.0451,
+      -1.5138
+    ],
+    "translation": [
+      0.075,
+      0.0,
+      0.0
+    ]
+  },
+  "camera": {
+    "fx": 459.86376953125,
+    "fy": 459.7806701660156,
+    "cx": 426.27410888671875,
+    "cy": 237.7833709716797,
+    "width": 848,
+    "height": 480
+  },
+  "Z_table": -0.0397,
+  "method": "rotation_from_15_pose_plus_measured_mount",
+  "num_poses": 15,
+  "source_rotation": "so101-depth-pick hand_eye_rightboard_converge_summary (rotation only)",
+  "translation_reference": "gripper body origin",
+  "translation_convention": "camera origin expressed in gripper frame; gripper +X is upward at detect pose",
+  "measured_mount": {
+    "camera_above_arm_m": 0.075,
+    "axis": "gripper +X",
+    "lateral_m": 0.0,
+    "forward_m": 0.0,
+    "provided_by_operator_date": "2026-10-17"
+  },
+  "verification": {
+    "status": "field_verified_basket_center",
+    "date": "2026-10-17",
+    "operator_result": "arrived at a relatively correct center position"
+  }
+}

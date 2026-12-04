@@ -1,0 +1,43 @@
+{
+  "name": "adora-nano-object-operate",
+  "version": "0.2.0",
+  "description": "Object operate closed loop: move SO-101 to detect pose, capture with Orbbec 335, VLM detects the configured target object, VLM picks grasp point, arm grasps and places into basket, VLM verifies. Triggers: 螺丝刀, 物料识别, 抓取, 放置, 物体操作",
+  "tools": [
+    {
+      "name": "object_operate_loop",
+      "description": "Use phase=pick at point3, phase=place at point4. Physical phases require verified geometry. A successful pick keeps the gripper closed and records carry state; place refuses without that record.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "phase": {
+            "type": "string",
+            "enum": [
+              "pick",
+              "place",
+              "full"
+            ],
+            "default": "full"
+          },
+          "target_object": {
+            "type": "string",
+            "description": "Target object override; omitted means use object_config.yaml task.target_object"
+          },
+          "dry_run": {
+            "type": "string",
+            "enum": [
+              "detect",
+              "arm",
+              "trial",
+              "none"
+            ],
+            "default": "none"
+          },
+          "max_attempts": {
+            "type": "integer",
+            "description": "Retry budget override; omitted means use object_config.yaml task.max_attempts"
+          }
+        }
+      }
+    }
+  ]
+}

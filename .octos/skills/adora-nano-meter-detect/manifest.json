@@ -1,0 +1,19 @@
+{
+  "name": "adora-nano-meter-detect",
+  "version": "0.2.1",
+  "author": "gosim",
+  "description": "仪表识别 skill：机械臂运动到 detect-pose、Gemini335 采集 RGB、VLM 识别数字读数与文字标签、结果写入文本文档后保持 detect-pose。只保留 meter_detect 一个工具。",
+  "timeout_secs": 600,
+  "requires_network": true,
+  "tools": [
+    {
+      "name": "meter_detect",
+      "description": "运行仪表检测：机械臂运动到 detect-pose，Gemini335 拍照，VLM 识别仪表上的数字读数和文字标签，结果写入 ~/meter_results/ 下时间戳命名的 .txt 文本文档；识别后机械臂保持 detect-pose 不再运动。",
+      "input_schema": {
+        "type": "object",
+        "properties": {},
+        "required": []
+      }
+    }
+  ]
+}

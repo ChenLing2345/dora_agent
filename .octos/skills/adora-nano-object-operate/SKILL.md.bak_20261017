@@ -1,0 +1,89 @@
+---
+name: adora-nano-object-operate
+description: VLM-driven object grasp and place loop. Moves SO-101 to a detect pose, captures RGB with the Orbbec 335, VLM detects the target object (default screwdriver) and picks the grasp point, the arm grasps it and places it into the basket, then VLM verifies the placement. The tool execution IS a dora run of object-task.yaml (start-on-boot dataflow, self-destructs on terminal state). Triggers: 螺丝刀, 物料识别, 抓取, 放置, 物体操作
+version: 0.1.0
+author: gosim
+always: false
+hardware_requirements: SO101_1.14x bridge (8768, auto-restarted when unhealthy); Orbbec 335 + pyorbbecsdk (orbbec venv, camera node reused from adora-nano-valve-operate); PC VLM service 8789 (/detect-cola reused + /plan-object-action)
+---
+
+# Object Operate Loop Skill（启动即跑的全流程闭环 dora dataflow）
+
+调用本 skill = 执行 `dora run dataflows/object-task.yaml`（与 adora-nano-valve-operate / meter-detect 同架构）：
+
+```
+octos 调工具 object_operate_loop（target_object / dry_run / max_attempts）
+ └─ main（bash 适配层：前台 dora run → 读结果文件 → stdout JSON）
+ └─ dataflow 启动即跑（无 HTTP 触发、无常驻）
+ orchestration：bridge 自愈 → 运动到 detect-pose + 开爪 + settle
+ → 拍照 → VLM /detect-cola 检测目标物料 → VLM /plan-object-action 选抓取点
+ → 深度→3D→基座坐标 → 预接近 → 推进抓取 → 闭爪
+ → 提起 → 移到篮子 → 开爪 → VLM 验证放置
+ 终态（DONE/FAILED）：
+ → 结果写 /tmp/object_task_result.json
+ → dora 消息广播 done → keepalive 收到后退出
+ → os._exit → daemon 级联停 camera（相机释放）
+ → dora run 判 AllInputsClosed 自拆 → 进程返回
+ └─ main 读结果文件 → stdout 结构化 JSON 回传 octos
+```
+
+**无 8791 端口、无常驻进程、main 无编排逻辑**——任务编排与资源释放全在 dataflow 内。
+camera 节点直接复用 valve 的 `valve_task_nodes.camera_node`（零改动），故环境变量沿用 `VALVE_TASK_*` 前缀；orchestration / keepalive 用 `OBJECT_TASK_*`。
+
+## Tools
+
+### object_operate_loop
+
+| 参数 | 类型 | 默认 | 说明 |
+|---|---|---|---|
+| `target_object` | string | 见 `object_config.yaml` | VLM 检测类别；调用参数只做场景覆盖 |
+| `dry_run` | string | `none` | `detect`=只拍照 + 检测（**不动臂**）；`arm`=运动 + 抓取 + 抓取验证（**不放置**）；`none`=全流程闭环（含放置验证） |
+| `max_attempts` | integer | 见 `object_config.yaml` | 抓取/放置失败的最大重试次数，超过则 FAILED；调用参数只做场景覆盖 |
+
+流程：bridge 自愈 → 运动到 detect-pose（`[0, -85, 0, 85, 0]`°，config 可改）+ 开爪 + settle → Gemini335 采一帧 RGB（坏帧自动重试）→ VLM 检测可乐（bbox + 竖放确认）→ VLM 选抓取点（**瓶盖**， 观察：相机安装位置 + 夹爪长度决定抓瓶盖比抓瓶身更适合）→ 深度邻域中值 → 基座坐标 → 预接近 `approach_clearance_m` → 关节空间推进到瓶盖中心 → 闭爪（宽度 `grasp_close_width_m` 按瓶盖外径配）→ VLM 验证瓶已离桌 → 提起 `lift_height_m` → 移到篮子位姿 → 开爪 → VLM 验证瓶在篮中 → DONE。
+
+检测/抓取/放置各阶段失败均按 `max_attempts` 重试；抓取失败回 detect-pose 重新规划。结果固定写 `results_dir`（默认 `~/Pictures/object_results/`）：`object_latest.jpg`（检测原图，覆盖式）+ `object_latest_annotated.jpg`（标注图，检测响应 annotated_b64 解码落盘）+ `latest_depth.jpg` / `latest_depth_overlay.jpg`（几何链深度调试图，复用 valve `compute_handle_point` 的 debug 参数，标定抓取点观察用）。
+
+## 结果文件（/tmp/object_task_result.json）
+
+orchestration 终态写出、main 读取并摘要，字段约定：
+
+- `state`：`DONE` / `FAILED`
+- `error`：失败原因（DONE 时为空）
+- `objects`：检测到的目标列表（main 用它算"识别到 N 个目标"）
+- `placed`：bool，是否放置成功（main 用它算"放置成功/失败"）
+- `attempts`：已用尝试次数
+- `results_file`：结果照片/文档路径
+
+## 配置（object_config.yaml）
+
+20T 部署位置 `~/object_config.yaml`，读取优先级：`OBJECT_ROBOT_CONFIG` 环境变量 > 家目录 > 仓库根 > skill 目录兜底。关键项：`vlm_server`（8789）、`results_dir`、`arm.detect_pose_deg`、`grasp_center_offset_m`（表面点→瓶盖中心推进量 = 盖半径+余量，标定）、`grasp_close_width_m`（瓶盖外径−2mm，标定）、`approach_clearance_m`、`approach_lateral_offset_m`（瞄准线横向偏移，正值 = 画面左 = 固定片侧；瓶盖默认 0）、`lift_height_m`、`capture_settle_s`、`task.basket_pose`（标定）、`task.max_attempts`。
+
+## 环境变量
+
+- `OBJECT_TASK_RESULT_FILE`：结果文件（默认 `/tmp/object_task_result.json`）
+- `OBJECT_ROBOT_CONFIG`：配置文件路径（优先于 `~/object_config.yaml`）
+- `OBJECT_TASK_RELEASE=0`：禁用终态自拆（调试）；`OBJECT_TASK_RELEASE_DELAY_S` 终态延迟（默认 5s）
+- `OBJECT_TASK_KEEPALIVE_S`（默认 5s）、`OBJECT_TASK_KEEPALIVE_TIMEOUT_S`（默认 300s）：keepalive 心跳与兜底自拆
+- `OBJECT_SKIP_BRIDGE_CHECK=1`：跳过 bridge 自愈（调试）
+
+## 硬件依赖
+
+- SO101_1.14x bridge `http://127.0.0.1:8768`（假健康/CONTROLLER_BUSY 自动重启，meter 复用）
+- Orbbec Gemini335（valve 相机模块，orbbec venv 采集，preview 观众窗口保持相机已热）
+- 本机 8789 VLM 服务：`/detect-cola`（复用，检测可乐）+ `/plan-object-action`（新增，抓取点/验证决策）——VLM 只给语义与像素级决策，**不给 3D 数值**，3D 全部走深度几何链
+
+## 相机互斥（谁占用谁释放）
+
+- 任务终态后 dataflow 自行拆除（done 广播 → keepalive 退出 → AllInputsClosed 自拆），Gemini335 随之释放，零 pkill
+- 与 valve/meter skill 交替使用：各自任务结束都自行释放；可按任意顺序调用
+- 异常中断残留手动停：`pkill -f 'object[_]task_nodes'` + `pkill -f 'dora run.*object[-]task.yaml'`（字符类防 pkill 自伤）
+
+## 已知边界
+
+- 只处理**固定竖放**的可乐瓶；detect-pose 视野是瓶子正面（相机水平朝前），姿态 = 手腕保持 detect-pose 朝向、夹爪水平前伸
+- **抓取目标 = 瓶盖**（观察：相机安装位置 + 夹爪长度决定抓瓶盖比抓瓶身更适合）；瓶盖细（外径 ~30mm），固定片天然有 ~17mm 间隙，瞄准线不再左偏（`approach_lateral_offset_m: 0`）
+- VLM 空间精度不足：不做 6D 位姿输出、不做多物体避障/路径规划（单瓶 + 固定篮子）
+- 闭爪目标宽度 `grasp_close_width_m`（瓶盖外径−2mm）；夹持判断 = 闭爪读宽度（粗判）+ VLM 拍照验证（终判）
+- ⚠️ 不对称夹爪的闭合宽度耦合：pinch site 按 64mm 闭合宽度标定，改抓瓶盖后闭合宽度 28mm，动片闭合时会把瓶盖往固定片推 ~19mm（32−28/2）；若发现瓶盖被推歪/瓶子倾斜，把 `approach_lateral_offset_m` 往负方向（动片侧）补 ~0.019 再试
+- dataflow 老化（长跑小时级 zenoh 失效）仍需重启 dataflow；本 skill 每次调用都是新进程，天然规避

@@ -1,0 +1,24 @@
+{
+  "name": "adora-nano-valve-operate",
+  "version": "0.1.0",
+  "author": "gosim",
+  "description": "阀门操作闭环 skill：机械臂到检测位、Gemini335 采集、VLM 识别、夹爪下压手柄、回位验证、自动重压。只保留 valve_operate_loop 一个工具。",
+  "timeout_secs": 900,
+  "requires_network": true,
+  "tools": [
+    {
+      "name": "valve_operate_loop",
+      "description": "运行阀门操作闭环：机械臂去检测位、Gemini335 采集、VLM 识别阀门手柄、计算 3D 点、夹爪闭合下压手柄、回位后 VLM 验证；非目标状态自动重压（最多 max_attempts 轮）。decision 选 rule（规则查表）或 vlm（VLM 建议行程，失败自动降级 rule）。",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "target_state": {"type": "string", "description": "目标阀门状态", "default": "open"},
+          "decision": {"type": "string", "description": "决策器：rule 或 vlm", "default": "rule"},
+          "max_attempts": {"type": "integer", "description": "重压上限；不传则使用 valve_config.yaml 中的 valve_task.max_attempts"},
+          "dry_run": {"type": "string", "description": "none/arm/full 调试模式", "default": "none"}
+        },
+        "required": []
+      }
+    }
+  ]
+}

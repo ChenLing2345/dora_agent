@@ -1,0 +1,58 @@
+{
+  "schema_version": 1,
+  "recorded_at": "2026-10-16T16:58:58+08:00",
+  "robot": "SO101_1.14x-hw-001",
+  "source": "bridge get_state; user manually placed arm at initial pose after reboot",
+  "purpose": "observed_manual_initial_pose_reference",
+  "joints": [
+    "shoulder_pan",
+    "shoulder_lift",
+    "elbow_flex",
+    "wrist_flex",
+    "wrist_roll"
+  ],
+  "joint_positions_rad": [
+    -0.12198125321630698,
+    -1.9263831875858293,
+    1.6992985904032702,
+    -2.0360895977111872,
+    -0.07364905854569478
+  ],
+  "joint_positions_deg": [
+    -6.989010989010989,
+    -110.37362637362638,
+    97.36263736263736,
+    -116.65934065934067,
+    -4.21978021978022
+  ],
+  "gripper_width_m": 0.0,
+  "model_joint_limits_rad": [
+    [
+      -1.91986,
+      1.91986
+    ],
+    [
+      -1.74533,
+      1.74533
+    ],
+    [
+      -1.69,
+      1.69
+    ],
+    [
+      -1.65806,
+      1.65806
+    ],
+    [
+      -2.74385,
+      2.84121
+    ]
+  ],
+  "outside_model_limits": [
+    "shoulder_lift",
+    "elbow_flex",
+    "wrist_flex"
+  ],
+  "automatic_motion_target_valid": false,
+  "note": "Do not command this pose as HOME/SAFE until joint calibration and physical limits are reviewed."
+}

@@ -1,0 +1,52 @@
+#!/bin/bash
+# octos 工具协议适配：调用 object_operate_loop = 执行 dora run（dataflow 即任务本体）。
+# stdin JSON 参数 → OBJECT_TASK_PARAMS env → 前台 dora run → 读结果文件 → stdout JSON
+set -u
+
+# 工具参数（target_object / dry_run / max_attempts，valve main 同款协议）：
+# dora run 不把父进程 env 传给节点，参数同时落文件
+# 供 orchestration 兜底读取（OBJECT_TASK_PARAMS env > /tmp/object_task_params.json）
+# ⚠️ 不用 valve 原版 "${PARAMS:-{}}"：bash 里默认值解析为 "{" 且末尾 "}" 是
+# 字面量——非空参数会被拼成非法 JSON（valve main 同款），故显式判空
+PARAMS="$(cat)"
+if [ -z "$PARAMS" ]; then PARAMS="{}"; fi
+export OBJECT_TASK_PARAMS="$PARAMS"
+echo "$PARAMS" > /tmp/object_task_params.json
+
+SKILL_DIR="$(cd "$(dirname "$0")" && pwd)"
+export PYTHONPATH="$SKILL_DIR"
+export PATH="/home/HwHiAiUser/.conda/envs/gosim/bin:$PATH"
+
+DATAFLOW="$SKILL_DIR/dataflows/object-task.yaml"
+RESULT_FILE="${OBJECT_TASK_RESULT_FILE:-/tmp/object_task_result.json}"
+rm -f "$RESULT_FILE"  # 防读到上一次任务的残留结果
+
+# dora run 前台阻塞：dataflow 启动即跑检测，终态后自拆，dora run 随之退出
+dora run "$DATAFLOW"
+RUN_EXIT=$?
+
+if [ -f "$RESULT_FILE" ]; then
+  /home/HwHiAiUser/.conda/envs/gosim/bin/python3 -c '
+import json, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+state = d.get("state", "FAILED")
+err = d.get("error") or ""
+objects = d.get("objects", [])
+placed = d.get("placed", False)
+picked = d.get("picked", False)
+trial_grasped = d.get("trial_grasped", False)
+trial_lift_completed = d.get("trial_lift_completed", False)
+summary = ("试抓动作与竖直上提完成；需现场确认是否夹住，机械臂保持当前姿态" if trial_lift_completed else
+           "螺丝刀试抓成功，夹爪保持闭合，机械臂停在当前位置" if trial_grasped else
+           "螺丝刀抓取成功，夹爪保持闭合" if picked else
+           "放置成功" if placed else
+           "识别到 {} 个目标".format(len(objects)))
+if state != "DONE":
+    summary = "物体操作失败" + (("；" + err) if err else "")
+print(json.dumps({"output": summary, "success": state == "DONE",
+                  "detail": d}, ensure_ascii=False))
+' "$RESULT_FILE"
+else
+  echo "{\"output\": \"物体操作失败：无结果文件（dora run exit=$RUN_EXIT）\", \"success\": false}"
+fi
+exit 0

@@ -1,0 +1,2 @@
+[console_scripts]
+octos-spec-bridge = octos_spec_bridge.__main__:main

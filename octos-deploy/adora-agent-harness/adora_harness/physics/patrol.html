@@ -1,0 +1,87 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ADORA · 巡检控制台</title>
+<style>
+:root{color-scheme:dark;--bg:#10191e;--panel:#172329;--line:#314147;--ink:#e9f2ee;--muted:#a3b6b3;--mint:#91efbf;--amber:#ffd28c}*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:15px Inter,"Noto Sans CJK SC",sans-serif}main{max-width:1740px;margin:auto;padding:18px 24px}header,.bar,.tabs,form{display:flex;align-items:center;gap:12px}header{justify-content:space-between;margin-bottom:16px}h1,h2,p{margin:0}h1{font-size:24px;letter-spacing:.02em}h2{font-size:16px}.muted,time{color:var(--muted)}.badge{color:var(--mint);border:1px solid #466556;border-radius:20px;padding:5px 12px}button,textarea{font:inherit;border:1px solid var(--line);border-radius:7px;background:#25373d;color:var(--ink)}button{cursor:pointer;padding:7px 12px}button:hover,button.on{border-color:var(--mint);color:var(--mint)}.stop{color:var(--amber)}.grid{display:grid;grid-template-columns:minmax(0,1.45fr) minmax(350px,1fr);gap:16px;align-items:start}.card{background:var(--panel);border:1px solid var(--line);border-radius:12px;overflow:hidden}.bar{padding:11px 15px;justify-content:space-between}.live{position:relative;background:#0a1012}.live>img{width:100%;max-height:44vh;object-fit:contain;display:block}.live canvas{position:absolute;width:18%;height:auto;bottom:10px;right:10px;background:#152428ed;border:1px solid #465650;border-radius:7px}.cams{display:grid;grid-template-columns:1fr 1fr;gap:2px}.cams figure{position:relative;margin:0;text-align:center;background:#0a1012}.cams img{width:100%;height:16vh;object-fit:contain}.cams figcaption{position:absolute;bottom:6px;left:8px;background:#13212ace;padding:2px 7px;border-radius:4px;font-size:12px}.mono,pre{font-family:"IBM Plex Mono",monospace;font-size:12px}#messages{height:29vh;min-height:140px;overflow:auto;display:flex;flex-direction:column;gap:10px;padding:12px}.msg{line-height:1.5;white-space:pre-wrap;overflow-wrap:anywhere}.msg b{font-size:12px;color:var(--mint);margin-right:9px}.msg.mine b{color:var(--amber)}form{padding:10px;border-top:1px solid var(--line)}textarea{resize:vertical;min-height:47px;max-height:120px;flex:1;padding:8px;background:#101c21}form button{background:var(--mint);color:#14261d;font-weight:650}.stack{display:grid;gap:12px}.tabs{gap:4px;padding:9px 10px;flex-wrap:wrap}.tabs button{border-color:transparent;background:transparent}.tabs .on{background:#263c38}.pane{overflow:auto;padding:6px 12px 12px;min-height:110px;max-height:29vh}.row{padding:8px 0;border-top:1px solid var(--line);overflow-wrap:anywhere}.row b{color:var(--mint);margin-right:7px}details{padding:5px 0}summary{cursor:pointer}pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#101a20;padding:9px;border-radius:5px;color:#d0dfdb}a{color:var(--mint);margin-right:10px}.trace{margin-top:14px}.trace .pane{height:22vh;min-height:135px}#flow{display:flex;gap:7px;flex-wrap:wrap;padding:0 14px 10px}#flow span{color:var(--muted);font-size:13px}#flow span.active{color:var(--mint);font-weight:700}small{font-size:12px}button:disabled{opacity:.5}@media(max-width:860px){main{padding:10px}.grid{grid-template-columns:1fr}.live>img{max-height:48vh}#messages{height:220px}.trace .pane{height:300px}}
+
+#decisions{display:flex;gap:12px;overflow-x:auto;margin:0 14px 12px;align-items:stretch}
+.decision{flex:1 0 min(370px,85%);max-width:580px;border-left:3px solid var(--mint);background:#122026;padding:10px 14px;border-radius:5px}
+.decision p{margin:5px 0;line-height:1.45;overflow-wrap:anywhere}.decision small{color:var(--muted);margin-right:8px}.decision strong{color:var(--mint)}
+.trace .pane{height:16vh}.trace>details{margin:0 14px 12px}
+</style></head><body><main><header><h1>ADORA <span class="muted">/</span> 巡检控制台</h1><div class="bar"><span class="badge" id="status">连接仿真中</span><button class="stop" id="stop">停止动作</button></div></header>
+<div class="grid"><section class="card"><div class="bar"><h2>MuJoCo 现场</h2><button id="shuffle">重排障碍</button><small id="pose" class="mono"></small></div><div class="live"><img id="overview" alt="仿真全景"><canvas id="map" width="220" height="220" aria-label="实时路线与激光"></canvas></div><div class="cams"><figure><img id="chest" alt="胸口相机"><figcaption>胸口相机</figcaption></figure><figure><img id="wrist" alt="腕部相机"><figcaption>腕部相机</figcaption></figure></div></section>
+<div class="stack"><section class="card"><div class="bar"><h2>与巡检车对话</h2><small class="muted" id="queued"></small></div><div id="messages" aria-live="polite"></div><form id="form"><textarea id="entry" placeholder="例如：去读表，中途我会追加任务。" aria-label="巡检指令"></textarea><button>发送</button></form></section>
+<section class="card"><div class="tabs"><button data-view="goals" class="on">当前目标</button><button data-view="skills">技能库</button><span id="rev" class="muted"></span></div><div id="items" class="pane"></div></section></div></div>
+<section class="card trace"><div class="bar"><h2>决策与执行记录</h2><select id="filter" aria-label="筛选记录"><option value="">全部</option><option value="Kimi">Kimi 通信</option><option value="Harness">Harness 节点</option><option value="动作验收">验收结果</option></select></div><div id="flow"></div><div id="decisions"></div><details id="rawlog"><summary>逐条通信与节点原始记录</summary><div class="pane" id="events"></div></details></section>
+</main><script>
+const el=id=>document.getElementById(id), make=(tag,text)=>{let n=document.createElement(tag);if(text!=null)n.textContent=text;return n};
+const logs=[];let view='goals',state=null,route=[],messageKey='',itemKey='',lastSeq=0,filter='',stage='',session='';
+const stages=['观察','模型决策','保存意图','执行','验收','恢复'];
+function flow(name){if(name)stage=name;el('flow').replaceChildren(...stages.map(x=>{const n=make('span',x);if(x===stage)n.className='active';return n}))}
+function link(label,url){let n=make('a',label);n.href=url;n.target='_blank';n.rel='noopener';return n}
+function raw(value){return make('pre',JSON.stringify(value,null,2))}
+function entry(e){const d=make('details'),s=make('summary'),v=e.data;
+ s.textContent=new Date(e.at*1000).toLocaleTimeString()+'　'+e.kind+'　'+(v.tool||v.calls?.[0]?.function?.name||v.outcome||v.model||v.goal||'');d.append(s);
+ d.addEventListener('toggle',()=>{if(!d.open||d.childNodes.length>1)return;
+ if(e.kind==='Kimi 请求'){for(const m of v.body.messages)if(Array.isArray(m.content))for(const p of m.content)if(p.image_url)d.append(link('输入图像',p.image_url.url))}
+ if(v.images)for(const [k,url] of Object.entries(v.images))d.append(link(k==='chest'?'胸口证据':'腕部证据',url));
+ d.append(raw(v))});return d}
+function redrawLogs(){el('events').replaceChildren(...logs.filter(x=>x.kind.includes(filter)).slice().reverse().map(entry))}
+el('filter').onchange=e=>{filter=e.target.value;el('rawlog').open=true;redrawLogs()};
+function items(){const val=view==='goals'?state.goals:state.skills,key=view+JSON.stringify(val);if(key===itemKey)return;itemKey=key;
+ const box=el('items');box.replaceChildren();
+ if(view==='skills'){box.append(make('p',state.disabled?.includes('read_meter')?'技能学习实验 · 内置读表已禁用。通过盲测与现场复验的程序会出现在这里。':'基础技能 · 导航、拍照、阀门观察与开关、读表、抓取和放置'));
+ for(const [name,v] of Object.entries(val)){let d=make('details'),s=make('summary',name+' · '+v.description);d.append(s);if(v.measurement){d.append(make('pre',v.measurement.source));const check=v.validation||{};
+ if(check.trials)d.append(make('p','独立验收 '+check.trials.filter(t=>t.pass).length+' / '+check.trials.length+' 通过'));
+ if(check.field)d.append(make('p','现场读数 '+check.field.measurements.camera_reading.toFixed(4)));
+ }else d.append(raw(v.vision||v.program));if(v.validation){let proof=make('details');proof.append(make('summary','展开验证数据'),raw(v.validation));d.append(proof)}box.append(d)}return}
+ if(!val.length){box.append(make('p','等待第一条巡检指令。'));return}
+ for(const g of val){let d=make('div');d.className='row';d.append(make('b',({pending:'待办',done:'已验收',skipped:'条件跳过',cancelled:'已取消'})[g.state]),make('span',g.id+'　'+g.skill+(g.target_state?' → '+g.target_state:'')+(g.station?' @ '+g.station:'')+(g.reason?' · '+g.reason:'')));
+ if(g.proof){let detail=make('details');detail.append(make('summary','查看测量与照片'),raw(g.proof.measurements));for(const [k,v] of Object.entries(g.proof.images))detail.append(link(k,v));d.append(detail)}box.append(d)}}
+document.querySelectorAll('[data-view]').forEach(n=>n.onclick=()=>{view=n.dataset.view;document.querySelectorAll('[data-view]').forEach(b=>b.classList.toggle('on',b===n));items()});
+const labels={learn_measurement:'现场研发新技能',run_measurement:'调用已学测量技能',navigate_to_waypoint:'导航',inspect_valve:'观察阀门',valve_operate_loop:'调整阀门',meter_detect:'读取仪表',object_operate_loop:'操作螺丝刀',capture_scene:'拍照'};
+function narrative(){
+ const b=el('decisions'), actions=logs.filter(e=>e.kind==='派发技能').slice(-20).reverse();
+ b.replaceChildren();
+ if(!actions.length){const pending=logs.filter(e=>['Kimi 请求','Kimi 返回','任务修订','错误'].includes(e.kind)).at(-1);
+ const text=pending?(pending.kind==='任务修订'?'已收到目标，正在选择动作。':pending.kind==='错误'?'指令处理遇到问题：'+pending.data.message:pending.kind==='Kimi 请求'?'指令已送达 Kimi，等待返回。':'Kimi 已返回。可展开原始通信查看参数。'):'等待你的指令。模型选择、实际动作和验收将在这里逐项出现。';b.append(make('p',text));return}
+ for(const e of actions){const v=e.data,d=make('article');d.className='decision';
+ const result=logs.find(x=>x.kind==='动作验收'&&x.data.action_id===v.action_id);
+ const nodes=logs.filter(x=>x.kind.startsWith('Harness')&&[x.data.operation,x.data.operation_id,x.data.id].some(id=>typeof id==='string'&&id.startsWith(v.action_id+':')));
+ const failure=nodes.findLast(x=>x.data.outcome==='not_done'||x.data.outcome==='unsafe');
+ const k=logs.find(x=>x.kind==='Kimi 返回'&&x.data.id===v.decision_request);
+ let args={};try{args=JSON.parse(k?.data.calls?.[0]?.function.arguments||'{}')}catch{}
+ function line(name,value){const p=make('p');p.append(make('small',name),make('span',value));d.append(p)}
+ d.append(make('strong',(labels[v.tool]||v.tool)+' · '+(result?'已验收':failure?'未通过验收':'执行中')));
+ line('任务',v.instruction);line('Kimi 选择',args.basis||args.choice||v.goal);
+ line('技能参数',v.tool+' '+JSON.stringify(v.args));if(v.args.waypoint&&v.resolved_pose)line('目标 x / y / yaw',v.resolved_pose.map(x=>x.toFixed(3)).join(' / '));
+ if(v.tool==='learn_measurement'){const subset=logs.filter(x=>x.seq>e.seq&&(!result||x.seq<result.seq));
+ for(const x of subset){if(x.kind==='候选技能')line('Kimi 候选 '+x.data.attempt,x.data.name);
+ if(x.kind==='候选参数标定'&&x.data.scale_m)line('标定邻域',(x.data.scale_m*1000).toFixed(0)+' mm');
+ if(x.kind==='技能盲测')line('独立标定靶',x.data.trials.filter(t=>t.pass).length+' / '+x.data.trials.length+' 通过');
+ if(x.kind==='候选未注册')line('重试原因',x.data.failure);
+ if(x.kind==='已验证并注册技能')line('已保存',x.data.name)}}
+ if(failure)line('遇到的问题',failure.data.reason||failure.data.outcome);
+ const recover=nodes.find(x=>x.kind.endsWith('recovery_selected'));if(recover)line('恢复动作',recover.data.tool);
+ if(result){const m=result.data.measurements;
+ if(m.motion==='already_at_target')line('现场判断','目标已经满足，保持阀柄位置。');
+ if(m.hinge_angle_deg!=null)line('阀门验收','铰链 '+m.hinge_angle_deg.toFixed(2)+'°，相机 '+m.camera_handle_angle_deg.toFixed(2)+'°');
+ else if(m.position_error_m!=null)line('到站验收','位置误差 '+(100*m.position_error_m).toFixed(2)+' cm');
+ else if(m.camera_reading!=null)line('读表验收',m.camera_reading.toFixed(4));
+ else if(m.valve_state)line('阀柄观测',m.valve_state+' · '+m.camera_handle_angle_deg.toFixed(2)+'°');
+ else line('验收数据',JSON.stringify(m));for(const [cam,u] of Object.entries(result.data.images))d.append(link(cam==='chest'?'胸口证据':'腕部证据',u))}
+ const detail=make('details');detail.append(make('summary','查看这一步的模型通信和控制记录'));
+ const req=logs.find(x=>x.kind==='Kimi 请求'&&x.data.id===v.decision_request);for(const row of [req,k,...nodes,result].filter(Boolean))detail.append(entry(row));
+ d.append(detail);b.append(d)}}
+function map(p){for(const e of p.events)if(e.event==='navigation_path')route=e.route;const c=el('map').getContext('2d'),xy=([x,y])=>[110+x*37,110-y*37];c.clearRect(0,0,220,220);c.fillStyle='#f38148';for(const pos of (state.layout?.obstacles||[])){const [x,y]=xy(pos);c.fillRect(x-5,y-7,10,14)}c.strokeStyle='#83c9ea';c.beginPath();route.forEach((p,i)=>i?c.lineTo(...xy(p)):c.moveTo(...xy(p)));c.stroke();c.fillStyle='#ffd189';for(const pt of p.lidar_points)c.fillRect(...xy(pt),2,2);c.fillStyle='#91efbf';c.beginPath();c.arc(...xy(p.base),4,0,Math.PI*2);c.fill()}
+async function poll(){try{const r=await fetch('/state?after='+lastSeq);if(!r.ok)throw Error(r.status);state=await r.json();if(session && session!==state.session){logs.length=0;lastSeq=0;route=[];stage='';redrawLogs();flow('')}session=state.session;const p=state.physics;el('status').textContent=state.status;el('pose').textContent=p.base.map(x=>x.toFixed(2)).join(' / ')+'　'+p.sim_time.toFixed(1)+' s';el('rev').textContent=state.revision?'修订 '+state.revision+' · '+(state.finish==='home'?'结束后返航':'结束后原地等待'):(state.disabled?.includes('read_meter')?'内置读表已禁用':'');el('queued').textContent=state.queue?'待处理 '+state.queue:'';
+ const msgs=state.messages;if(messageKey!==JSON.stringify(msgs)){messageKey=JSON.stringify(msgs);const b=el('messages');b.replaceChildren(...msgs.map(m=>{let d=make('div');d.className='msg '+(m.role==='你'?'mine':'');d.append(make('b',m.role),make('span',m.text));return d}));b.scrollTop=b.scrollHeight}
+ for(const e of state.events){logs.push(e);lastSeq=e.seq;if(e.kind.includes(filter))el('events').prepend(entry(e));
+ const k=e.kind;flow(k.includes('observed')?'观察':k.includes('Kimi')?'模型决策':k.includes('intent_saved')?'保存意图':k.includes('action_started')?'执行':k.includes('verified')?'验收':k.includes('recovery')?'恢复':'')}
+ if(state.events.length||!el('decisions').firstChild)narrative();items();map(p);for(const id of ['overview','chest','wrist']){const img=el(id);if(img.complete)img.src='/frame/'+id+'?t='+Date.now()}}
+ catch(e){el('status').textContent='等待服务连接'}setTimeout(poll,500)}
+const form=el('form'),input=el('entry');form.onsubmit=async e=>{e.preventDefault();let t=input.value.trim();if(!t)return;try{const res=await fetch('/chat',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({text:t})});if(!res.ok)throw Error(res.status);input.value='';input.focus()}catch(e){el('status').textContent='发送失败 '+e.message}};
+input.onkeydown=e=>{if(e.key==='Enter'&&!e.shiftKey&&!e.isComposing){e.preventDefault();form.requestSubmit()}};
+el('shuffle').onclick=async()=>{const r=await fetch('/layout',{method:'POST'});if(!r.ok)el('status').textContent=(await r.json()).error};
+el('stop').onclick=()=>fetch('/stop',{method:'POST'});flow('');poll();
+</script></body></html>

@@ -1,0 +1,99 @@
+---
+name: adora-nano-navigation
+description: Navigate ADORA NANO to a saved waypoint in the current map. A navigation arrival is an estimated base pose, not proof that a physical task target is aligned. Triggers include 导航到点位, 前往point1, 返回起点, 按顺序巡航.
+version: 0.3.1
+author: adora
+robot_type: adora-nano
+required_safety_tier: safe_motion
+hardware_requirements: persistent Dora navigation stack, mobile base, MS200 lidar
+ready_check:
+  - label: ADORA navigation bridge responds
+    command: curl -fsS -m 2 http://127.0.0.1:8769/healthz
+    timeout_secs: 3
+    retries: 10
+    critical: true
+---
+
+# ADORA NANO Navigation（当前地图的命名点位导航）
+
+本 Skill 只负责把底盘导航到**当前地图下已保存的命名点位**。Octos 工具是同步调用；
+定位、雷达、底盘、全局/局部规划及安全监督由常驻的
+`adora_nano_persistent_navigation.yml` 数据流执行。Skill 文档和模型提示词不决定
+`x/y/yaw`，不得把曾经的坐标、地图图片中的像素或肉眼估计直接当作新目标。
+
+## 点位来自哪里
+
+- 仅接受 `start`、`point1`、`point2`、`point3`、`point4`。调用格式：
+
+  ```json
+  {"waypoint":"point1"}
+  ```
+
+- `dora-nav` 在**每次下发目标时**读取
+  `apps/adora_nano_navigation/waypoints.yaml`；点位绑定的是当前保存地图的坐标系。
+  点位名称不等于固定的世界坐标，也不保证桌面物体始终在机械臂可达位置。
+- 若用户说“第一个点”“阀门”等语义目标，只在当前任务配置能明确对应某个点位时使用该名称；
+  对应关系不明时先请用户指定点位。不得自行生成任意坐标或猜测最近点。
+- 重新采点后，应结束正在运行的目标，并重新启动导航数据流以归档新的地图/点位版本。
+  地图版本变化后需重新核对所有点位；不得沿用旧坐标作推断。
+
+## 下发前
+
+1. 确认小车**实际在场地内**。定位初始点必须靠近小车真实位置；不能因为任务将从
+   `start` 开始，就在车位于场外或其他位置时执行 `dora-localize start`。
+2. 先检查导航状态。工具 `main` 会拒绝未取得新鲜位姿、`POSE_TIMEOUT` 或仍在执行
+   其他目标的情况；但软件状态不能证明物理位置正确。若车被搬动、地图已换或定位跳变，
+   停止下发并让操作者重新定位和核对场地标记。
+3. 查看 `out/navigation_runs/` 的地图/点位快照和静态间距报告；当前会话可运行
+   `python apps/adora_nano_navigation/navigation_run_recorder.py --report` 重算。
+   已知风险需先处理，不为了通过目标而缩小安全半径。**2026-10-16 版本的 `point4`
+   底盘中心到最近静态占用格中心约 0.327 m，障碍在保存朝向的前方。**当前局部
+   碰撞检查使用 0.40 m 圆形包络，故会保守地判为过近；但车体前半长 0.185 m，
+   加 0.02 m 余量后，该朝向的静态栅格前缘尚有约 0.10 m 空隙。圆形包络还覆盖
+   原地转向时车身侧角扫过的范围，因此**这不是已碰撞的证据，也不是可安全旋转的
+   证明**。只有在场内核对定位、实时雷达与朝向后才能判断是否需要重新采点；
+   不把本次静态数值当作永久禁行规则。该数值对应 PGM SHA-256 前缀 `b3d04e5b`
+   和点位文件前缀 `32077631`；版本改变后必须重算。
+
+## 如何理解返回结果
+
+`main` 经 Bridge 下发点位并等待本次 `goal_id` 的终态。`success=true` 仅对应
+`REACHED`，表示导航系统判断**估计的底盘中心位置和朝向**满足当前配置的容差和
+稳定时间；不表示激光没有近物，也不保证桌面目标可见、机械臂可达或轮子完全进入
+场地标线。当前配置示例为位置误差 ≤ 0.038 m、朝向误差 ≤ 0.087 rad、稳定 1 s；
+实际值应以返回状态的 `goal_tolerance` 和 `yaw_goal_tolerance` 为准。地图栅格为
+0.05 m，因此该数值不是实物测量精度的保证。
+
+返回 `REACHED` 后，Octos 报告 `goal_id`、`goal_distance`、`goal_yaw_error`，
+并让对应任务 Skill **重新确认视觉目标和机械臂工作范围**，然后才执行阀门、读表、
+抓取或放置。任务目标不匹配时，把它作为点位复核问题记录，不擅自移动底盘补偿。
+
+`BLOCKED`、`TIMEOUT`、`LOCALIZATION_LOST`、`CANCELLED`、`WAIT_TIMEOUT`、
+`POSE_TIMEOUT` 及其他失败均为 `success=false`。出现 `terminal_collision`、
+`collision_ahead`、`invalid_path` 或目标被判占用时：
+
+- 停止本轮后续点位与任务，不把“差几厘米”解释成到达，也不自动重试。
+- 报告 `goal_id`、终态和原因、`goal_distance`（同时换算厘米）、
+  `goal_yaw_error`、`local_reason`、`replan_count`，以及可用时的
+  `nearest_live_obstacle_m`、`nearest_collision_obstacle_m` 和障碍点相对坐标。
+- 激光点进入安全范围会**提前停车**，不等于发生实物碰撞。当前激光近点和保留障碍
+  近点若差异明显，结合本轮记录检查回波、人员/桌腿、旧障碍点与定位；
+  不凭肉眼或提示词单独判定地图/点位错误。
+- `terminal_no_progress` 表示在终点附近连续 15 s 没有足够的距离或角度改善；
+  小幅来回移动不算进展。报告为“近目标但未精确到点”，停车并给出剩余位置和角度
+  误差，不继续磨点或把它写成 `REACHED`。若视觉显示已可操作，先做**只读**目标
+  可见性、朝向和机械臂范围检查；是否在未达到导航精度时执行实体任务由操作者
+  根据这些证据明确决定，不能由 VLM 单凭“看起来到了”自动放行。
+- 根据记录先区分临时障碍、定位漂移、过严的包络和点位本身不合适；操作者确认
+  现场条件后可重试一次或按手册重新采点，不要求每次失败都重建地图。重复同一原因
+  时停止重试。地图不得手工编辑。
+
+## 多点任务与等待
+
+每次只调用一个 `navigate_to_waypoint`。纯导航序列在前一个点 `REACHED` 后
+才安排下一点；若该点带阀门、读表、抓取等实体任务，还须等任务返回 `SUCCEEDED`。
+任何失败都停止序列并说明下一步需要的现场核查。
+同步工具等待期间 Octos 聊天可能暂时无法接受新输入；需要立即停止时，操作者在
+独立终端使用 `dora-nav cancel` 或实体急停，不要再下发另一个点。
+
+任务 Skill 的到点后检查与失败约定见 `references/task-skill-contract-zh.md`。

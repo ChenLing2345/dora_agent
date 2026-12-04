@@ -1,0 +1,21 @@
+Metadata-Version: 2.4
+Name: octos-spec-bridge
+Version: 0.1.0
+Summary: SPEC-VENDOR-NODE-V1 ↔ octos HTTP bridge (dora node + FastAPI)
+Requires-Python: >=3.10
+Requires-Dist: dora-rs<0.3,>=0.2.1
+Requires-Dist: pyarrow>=14
+Requires-Dist: fastapi>=0.110
+Requires-Dist: uvicorn[standard]>=0.27
+Requires-Dist: httpx>=0.25
+Provides-Extra: dev
+Requires-Dist: pytest>=8; extra == "dev"
+Requires-Dist: ruff>=0.4; extra == "dev"
+Requires-Dist: mypy>=1.10; extra == "dev"
+Requires-Dist: types-PyYAML; extra == "dev"
+Provides-Extra: robots-agibot-a2
+Requires-Dist: agibot-a2-dora-node @ git+https://github.com/dorarobotics/agibot-a2-dora-node@main ; extra == "robots-agibot-a2"
+Provides-Extra: robots-moveit-arm
+Requires-Dist: moveit-arm-dora-node @ git+https://github.com/dorarobotics/moveit-arm-dora-node@main ; extra == "robots-moveit-arm"
+Provides-Extra: robots-nav-base
+Requires-Dist: nav-base-dora-node @ git+https://github.com/dorarobotics/nav-base-dora-node@main ; extra == "robots-nav-base"

@@ -1,0 +1,46 @@
+{
+  "_comment": "SO-101 (LeRobot/Feetech) hardware backend manifest. 5-DOF arm + gripper. Driven via the generic LeRobotBackend (ROBOT_BACKEND=lerobot). CALIBRATE signs/offsets on the robot; LeRobot's own calibrate() handles servo-tick homing.",
+  "lerobot_class": "lerobot.robots.so_follower.SO101Follower",
+  "robot_id": "so101",
+  "port": "/dev/ttyACM1",
+  "use_degrees": true,
+  "num_joints": 5,
+  "arm_qpos_start": 7,
+  "gripper_slots": 1,
+  "motor_names": [
+    "shoulder_pan",
+    "shoulder_lift",
+    "elbow_flex",
+    "wrist_flex",
+    "wrist_roll"
+  ],
+  "gripper_name": "gripper",
+  "arm_home": [
+    0.0,
+    -1.0,
+    1.0,
+    0.0,
+    0.0
+  ],
+  "signs": [
+    1,
+    1,
+    1,
+    1,
+    1
+  ],
+  "offsets": [
+    0,
+    0,
+    0,
+    0,
+    0
+  ],
+  "grip_open_w": 0.06,
+  "grip_open_pct": 100.0,
+  "grip_closed_pct": 0.0,
+  "max_relative_target": 10.0,
+  "hold_full_orientation": false,
+  "resync_after_failures": 3,
+  "calibration_dir": "/home/HwHiAiUser/octos-deploy/rebot-hw-dora-node/calibration"
+}

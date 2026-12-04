@@ -1,0 +1,84 @@
+#!/bin/bash
+# octos 工具协议适配（方案 B）：调用 patrol skill = 执行 dora run，dataflow 即任务本体。
+# argv[1] = 工具名；stdin = 参数 JSON → 参数文件 → 前台 dora run → 读结果文件 → stdout envelope
+#
+# 与 valve/object/meter main 同构（「patrol main 与 orchestration 交接」）：
+# main 只做四件事——写参数文件 → 拉起 dataflow → 读结果文件 → 打印 envelope。
+# 巡逻编排（preflight/站循环/报告/自拆）全在 dataflow 内的 patrol_orchestration 节点；
+# main 前台阻塞在 dora run，orchestration 终态退出 → keepalive 退出 → 数据流自拆
+# → dora run 返回 → main 读结果文件（零 pkill）。
+#
+# 工具：run_patrol / patrol_status / patrol_stop；未知工具 → INVALID_TOOL（preflight 冒烟用）。
+# envelope 的 JSON 组装全部委托 patrol_nodes/main_helper.py（可单测）——bash 拼 JSON
+# 不可靠，main 只做进程编排与文件交接。
+set -u
+
+TOOL="${1:-}"
+PARAMS="$(cat)"
+# ⚠️ 参数判空必须用显式 if——`"${PARAMS:-{}}"` 对非空参数会拼成 `{<json>}`
+# （多一个 }，非法 JSON），工具参数静默回退默认值。
+if [ -z "$PARAMS" ]; then
+  PARAMS="{}"
+fi
+
+SKILL_DIR="$(cd "$(dirname "$0")" && pwd)"
+# JSON 组装用 gosim python（完整路径；无该路径时退回系统 python3——
+# helper 只用标准库 + 按需 import patrol_nodes.plan，退回也无害）
+PY="${PATROL_PYTHON:-/home/HwHiAiUser/.conda/envs/gosim/bin/python3}"
+if [ ! -x "$PY" ]; then
+  PY="$(command -v python3 || echo /usr/bin/python3)"
+fi
+export PATH="/home/HwHiAiUser/.conda/envs/gosim/bin:$PATH"
+
+HELPER="$SKILL_DIR/patrol_nodes/main_helper.py"
+DATAFLOW="$SKILL_DIR/dataflows/patrol_task.yaml"
+# 巡逻计划：$SKILL_DIR/dataflows/patrol_plan_template.yaml，PATROL_PLAN_FILE 可覆盖
+# （与 orchestration.py 的 plan_file_path 同一 env 约定，两处必须指向同一个文件）
+PLAN_FILE="${PATROL_PLAN_FILE:-$SKILL_DIR/dataflows/patrol_plan_template.yaml}"
+PARAMS_FILE="${PATROL_PARAMS_FILE:-/tmp/patrol_params.json}"
+RESULT_FILE="${PATROL_RESULT_FILE:-/tmp/patrol_result.json}"
+STOP_FILE="${PATROL_STOP_FILE:-/tmp/patrol_stop}"
+LOCK_FILE="${PATROL_LOCK_FILE:-/tmp/patrol.pid}"
+REPORT_FILE="${PATROL_REPORT_FILE:-$HOME/Pictures/patrol_results/patrol_latest.txt}"
+
+case "$TOOL" in
+
+  # ---------------------------------------------------------------- 执行巡检
+  run_patrol)
+    # dora run 不把父进程 env 传给节点，参数走文件传递；
+    # 同时 export PATROL_TASK_PARAMS 作兜底（orchestration 读取优先级：文件 > env）
+    echo "$PARAMS" > "$PARAMS_FILE"
+    export PATROL_TASK_PARAMS="$PARAMS"
+    rm -f "$RESULT_FILE"   # 防读到上一次巡检的残留结果
+    rm -f "$STOP_FILE"     # 清残留停止文件：否则新巡检第一站就 ABORT（stopped_by_user）
+
+    # 运行模式：single（多机协同入口已移除）
+    # 计划缺失/损坏 → dora run 仍会拉起，preflight 会正式报计划错误（main 不越权拦截）。
+    RUN_DESC="dora run $DATAFLOW"
+    dora run "$DATAFLOW"
+    RUN_EXIT=$?
+
+    if [ -f "$RESULT_FILE" ]; then
+      "$PY" "$HELPER" summarize-result "$RESULT_FILE" "$REPORT_FILE"
+    else
+      "$PY" "$HELPER" no-result "$RUN_DESC" "$RUN_EXIT" "single"
+    fi
+    ;;
+
+  # ---------------------------------------------------------------- 查询进度
+  patrol_status)
+    "$PY" "$HELPER" report-status "$REPORT_FILE" "$STOP_FILE"
+    ;;
+
+  # ---------------------------------------------------------------- 请求停止
+  patrol_stop)
+    "$PY" "$HELPER" request-stop "$STOP_FILE" "$LOCK_FILE"
+    ;;
+
+  # ---------------------------------------------------------------- 未知工具
+  *)
+    "$PY" "$HELPER" invalid-tool "$TOOL"
+    ;;
+esac
+
+exit 0

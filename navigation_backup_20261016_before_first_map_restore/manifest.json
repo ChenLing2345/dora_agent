@@ -1,0 +1,15 @@
+{
+  "current_second_before_restore": {
+    "ms200_keyboard_map.pgm": "b3d04e5be0acedc64e21637b5820f8be5c91bd82fdb190ac58fb1e327108cd10",
+    "ms200_keyboard_map.yaml": "63772dcf693884da1f69493deabdfec8e72105564fd734a3412ce0587e2afbff",
+    "ms200_keyboard_map.metadata.json": "af34bc6875d9898c0c1a800f379b12cd7c3f008dc24c1171842a68df74a2622a",
+    "ms200_keyboard_map.posegraph.dora": "0715bf7b0aa9bb3ace9ec15b8bfa986c3d063b50ff5ac3ec5434b60df7a42fb3"
+  },
+  "first_archive": {
+    "ms200_keyboard_map.pgm": "9931f141b3176290216228f218ae9be512497f77a04303d19011ee98a7757bb0",
+    "ms200_keyboard_map.yaml": "80a4c900a6d12efdc5267b10d7a2408df7fbc91a29e45e680ec59a95eaeea9ea",
+    "ms200_keyboard_map.metadata.json": "055f318346410c6c2c69896aedeadeb0aaed7c309561249d90921199e0050034",
+    "ms200_keyboard_map.posegraph.dora": "5310e718332a953ab945141f8a7aa259bb7c8817d33ee8be878d4511addb83e2"
+  },
+  "old_waypoints_sha256": "32077631a4246e1943935d45580c10a5e79369a89314ed61cfa6d3b41a7dfb06"
+}

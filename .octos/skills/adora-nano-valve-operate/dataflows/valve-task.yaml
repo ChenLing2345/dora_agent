@@ -1,0 +1,91 @@
+# ============================================================
+# valve-task.yaml — 阀门操作闭环 dataflow（8791）：
+# 检测 → 3D 定位 → 决策 → 按压 → 回位 → 复核
+#
+# 依赖与启动顺序（octos 调 valve_operate_loop 工具时自动完成）：
+# 1. bridge（8768，so101-hw）——未运行则自动执行
+# ~/octos-deploy/octos-dora-bridge/scripts/start_bridge.sh
+# ⚠️ bridge 启动时机械臂会自动运动到 SAFE_CONFIG；
+# 随后的 detect_pose 运动由本闭环 MOVING_TO_DETECT 状态执行
+# （dry_run=arm 也执行，仅跳过按压相关运动）
+# 2. 本 dataflow（8791）——未运行则自动 dora run（隔离模式自带
+# coordinator，不依赖 dora up 会话）
+# 3. 本机 VLM（8789）——地址见 valve_config.yaml 的 vlm_server
+#
+# 任务终态后 orchestration 自行拆 dataflow 释放相机（VALVE_TASK_RELEASE_DELAY_S
+# 可调延迟）；main 侧仅在超时/查询失败等异常路径兜底 pkill。
+#
+# 手动启动/停止（兜底）：~/start_valve_env.sh / ~/stop_valve_env.sh
+# ============================================================
+nodes:
+  - id: keepalive
+    path: /home/HwHiAiUser/.conda/envs/gosim/bin/python
+    args: -m valve_task_nodes.keepalive_node
+    env:
+      PYTHONPATH: /home/HwHiAiUser/.octos/skills/adora-nano-valve-operate
+      # 收 orchestration 的 done 消息后退出，触发 dora run 自拆 dataflow；
+      # 超时兜底（840s = 任务 600s deadline + 余量）防 orchestration 崩溃残留
+      VALVE_TASK_KEEPALIVE_S: "5"
+      VALVE_TASK_KEEPALIVE_TIMEOUT_S: "840"
+    inputs:
+      done: orchestration/done
+    outputs:
+      - tick
+
+  - id: orchestration
+    path: /home/HwHiAiUser/.conda/envs/gosim/bin/python
+    args: -m valve_task_nodes.orchestration
+    env:
+      PYTHONPATH: /home/HwHiAiUser/.octos/skills/adora-nano-valve-operate
+      ARM_BRIDGE_URL: http://127.0.0.1:8768
+      VALVE_TASK_FAKE_IMAGE: /tmp/valve_task/rgb.jpg
+      VALVE_TASK_FAKE_DEPTH: /tmp/valve_task/depth.npy
+      # 方案A 按压 IK 的模型路径（与 geometry 节点同文件）
+      VALVE_MODEL_XML: /home/HwHiAiUser/octos-deploy/dora-moveit2/examples/move_group_demo/models/so101_pickplace_hw_scaled_114.xml
+    inputs:
+      keepalive: keepalive/tick
+      capture_result: camera/capture_result
+      point3d: geometry/point3d
+    outputs:
+      - trigger
+      - compute_request
+      - done
+
+  - id: camera
+    path: /home/HwHiAiUser/.venvs/orbbec-cam/bin/python
+    args: -m valve_task_nodes.camera_node
+    env:
+      PYTHONPATH: /home/HwHiAiUser/.octos/skills/adora-nano-valve-operate:/home/HwHiAiUser/octos-deploy/octos-dora-bridge/bridge
+      PYTHONPATH_OCTOS_CAMERA: /home/HwHiAiUser/octos-deploy/octos-dora-bridge/bridge
+      VALVE_TASK_CAMERA_PYTHON: /home/HwHiAiUser/.venvs/orbbec-cam/bin/python
+      OCTOS_CAMERA_COLOR_FORMAT: BGR
+      OCTOS_CAMERA_OUTPUT_COLOR_FIX: swap_rb
+      VALVE_TASK_CAPTURE_DIR: /tmp/valve_task
+      VALVE_TASK_ORBBEC_WARMUP_FRAMES: "45"
+      VALVE_TASK_ORBBEC_TIMEOUT_MS: "5000"
+      VALVE_TASK_ORBBEC_CAPTURE_ATTEMPTS: "30"
+      VALVE_TASK_ORBBEC_REBOOT_WAIT_S: "10"
+      VALVE_TASK_ORBBEC_HELPER_TIMEOUT_S: "60"
+      VALVE_TASK_CAMERA_TIMEOUT_S: "90"
+      VALVE_TASK_DEBUG_BAD_FRAME: "1"
+      # 曝光/增益： 设备读回 gain=16（满格）导致过曝——即使曝光
+      # 只有 156µs 画面仍过亮。增益钉到 4，自动曝光保持开启由 AE 调曝光补偿。
+      # 整体偏暗时优先调大 OCTOS_CAMERA_GAIN（2-8 之间试），仍不够再配
+      # OCTOS_CAMERA_EXPOSURE 手动曝光（微秒，需同时关自动曝光）。
+      OCTOS_CAMERA_GAIN: "4"
+    inputs:
+      trigger: orchestration/trigger
+    outputs:
+      - capture_result
+
+  - id: geometry
+    path: /home/HwHiAiUser/.conda/envs/gosim/bin/python
+    args: -m valve_task_nodes.geometry_node
+    env:
+      PYTHONPATH: /home/HwHiAiUser/.octos/skills/adora-nano-valve-operate
+      VALVE_HAND_EYE_FILE: /home/HwHiAiUser/.octos/skills/adora-nano-valve-operate/gemini335_hand_eye.json
+      VALVE_MODEL_XML: /home/HwHiAiUser/octos-deploy/dora-moveit2/examples/move_group_demo/models/so101_pickplace_hw_scaled_114.xml
+    inputs:
+      compute_request: orchestration/compute_request
+    outputs:
+      - point3d

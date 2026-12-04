@@ -1,0 +1,12 @@
+{
+  "name": "adora-agent-harness",
+  "version": "0.1.0",
+  "description": "持久任务执行、状态查询和停止；由 worker 自主推进，不需要聊天助手逐步补发动作。",
+  "binary": "main",
+  "timeout_secs": 15,
+  "tools": [
+    {"name": "run_harness", "description": "启动已经配置的任务。accepted 只表示已接收，不表示机器人完成。", "input_schema": {"type":"object","properties":{"mission_id":{"type":"string","pattern":"^[a-zA-Z0-9_-]+$"}},"required":["mission_id"],"additionalProperties":false}},
+    {"name": "harness_status", "description": "查询持久化进度和证据记录；历史结果不表示当前物体状态。", "input_schema": {"type":"object","properties":{"mission_id":{"type":"string","pattern":"^[a-zA-Z0-9_-]+$"}},"required":["mission_id"],"additionalProperties":false}},
+    {"name": "harness_stop", "description": "持久化停止请求。停止是否实际完成需读取 worker 的控制器反馈。", "input_schema": {"type":"object","properties":{"mission_id":{"type":"string","pattern":"^[a-zA-Z0-9_-]+$"}},"required":["mission_id"],"additionalProperties":false}}
+  ]
+}

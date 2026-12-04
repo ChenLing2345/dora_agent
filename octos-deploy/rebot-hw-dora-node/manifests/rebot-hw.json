@@ -1,0 +1,24 @@
+{
+  "_comment": "reBotArm B601-DM hardware backend manifest. Grasp geometry is shared with the sim manifest (moveit-arm-dora-node/skill_pack/manifests/rebot.json); this adds the hardware calibration. CALIBRATE signs/offsets/gripper angles on the real robot before first motion.",
+  "arm_home": [0.0, -1.0, -1.5, 0.0, 0.0, 0.0],
+  "arm_qpos_start": 7,
+
+  "arm_cfg_path": "/CHANGE_ME/config/arm_with_gripper.yaml",
+
+  "signs":   [1, 1, 1, 1, 1, 1],
+  "offsets": [0, 0, 0, 0, 0, 0],
+
+  "vlim":     [1.5, 1.5, 1.5, 3.0, 3.0, 3.0],
+  "max_step": [0.05, 0.05, 0.05, 0.06, 0.06, 0.06],
+  "soft_margin": 0.02,
+  "max_tracking_error": 0.8,
+  "tracking_breach_samples": 20,
+
+  "sim_lower": [-2.8, -3.14, -3.14, -1.87, -1.57, -3.14],
+  "sim_upper": [2.8, 0.0, 0.0, 1.57, 1.57, 3.14],
+
+  "grip_open_w": 0.085,
+  "grip_open_angle": 0.0,
+  "grip_closed_angle": 1.2,
+  "gripper_vlim": 3.0
+}

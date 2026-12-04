@@ -1,0 +1,29 @@
+nodes:
+  - id: keyboard_control
+    path: /home/HwHiAiUser/adora_nano_dora_navigation/chassis/feetech_kiwi_chassis_dora_node/build/keyboard_control_dora_node
+    inputs:
+      tick: dora/timer/millis/100
+    outputs: [CmdVelTwist]
+    env:
+      KEY_LINEAR_SPEED: '0.06'
+      KEY_ANGULAR_SPEED: '0.12'
+      KEY_COMMAND_TIMEOUT: '0.50'
+      KEYBOARD_FIFO: /tmp/feetech_kiwi_keyboard_fifo
+
+  - id: chassis
+    path: /home/HwHiAiUser/adora_nano_dora_navigation/chassis/feetech_kiwi_chassis_dora_node/sdk_node/target/release/feetech-kiwi-chassis-sdk-node
+    inputs:
+      tick: dora/timer/millis/50
+      CmdVelTwist: keyboard_control/CmdVelTwist
+    outputs: [Odometry]
+    env:
+      SERIAL_PORT: /dev/serial/by-id/usb-1a86_USB_Single_Serial_5B8E112713-if00
+      SERIAL_BAUD: '1000000'
+      WHEEL_IDS: '9,8,7'
+      WHEEL_ANGLES_DEG: '60,180,300'
+      LINEAR_TICKS_PER_MPS: '13350'
+      ANGULAR_TICKS_PER_RADPS: '1660'
+      SPEED_LIMIT: '1500'
+      ODOM_SOURCE: feedback
+      CMD_VEL_TIMEOUT_SEC: '0.35'
+

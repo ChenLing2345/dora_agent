@@ -1,0 +1,58 @@
+# SO-101 机械臂与相机统一配置（真相源）
+#
+# 20T 部署位置：/home/HwHiAiUser/valve_config.yaml（deploy_skill_to_20t.sh 自动同步）
+# 代码读取顺序：VALVE_ROBOT_CONFIG 环境变量 > ~/valve_config.yaml（20T 家目录）
+# > 仓库根（本机开发） > skill 目录兜底
+#
+# 单位约定：所有位姿统一为角度（deg）——safe_pose/home_pose 为 5 轴列表，
+# detect_pose_deg 为 6 轴 dict（gripper 仅记录，不随 move_to_joint_state 控制）
+
+# 本机（PC）VLM 推理服务地址——阀门/数字/可乐识别与闭环决策都走这里。
+# 改 PC IP 只需改这一处；环境变量 VALVE_SERVER 优先级更高（调试用）。
+vlm_server: http://10.0.0.113:8789
+
+arm:
+  # 安全位姿（deg，5 轴）：so101-hw-bridge dataflow 启动时 trajectory_executor 发出的
+  # 初始关节指令目标——dataflow 启动后机械臂会自动运动到该位姿。
+  # 肩 0°、大臂 -57.3°、肘 +57.3°、腕 0°、腕转 0°。
+  # ⚠️ 与 20T ~/octos-deploy/dora-moveit2/examples/move_group_demo/move_group_demo/config/so101.py
+  # 的 SAFE_CONFIG 物理一致，但那边是弧度 [0.0, -1.0, 1.0, 0.0, 0.0]（moveit 链实际读
+  # so101.py）；如改动此处须换算为弧度同步改那边。
+  safe_pose: [0.0, -57.3, 57.3, 0.0, 0.0]
+
+  # home 位姿（deg，5 轴）：抓取任务回位点，对应 so101.py 的 HOME_CONFIG
+  # （那边同为弧度 [0.0, -1.0, 1.0, 0.0, 0.0]，物理上与 safe_pose 同值）
+  home_pose: [0.0, -57.3, 57.3, 0.0, 0.0]
+
+  # 阀门检测初始位姿（detect_pose）：valve 闭环第一步的运动目标，
+  # 让腕部 Gemini335 正对前方阀门（reset 态相机朝下看不到阀门）。
+  # 来源： 重新标定后由用户定义并人工确认视野（新标定口径）。
+  detect_pose_deg:
+    shoulder_pan: 8.0
+    shoulder_lift: -85.0
+    elbow_flex: 0.0
+    wrist_flex: 85.0
+    wrist_roll: 0.0
+    gripper: 0.0     # 仅记录，不随 move_to_joint_state 自动控制
+
+camera:
+  # 固定 RGB 相机通道（valve_detect 工具拍照识别用）
+  # 20T 现状：/dev/video0-7 被 Orbbec Gemini 335 的
+  # 各数据流占用（深度/彩色/IR 等），USB 固定相机在 /dev/video8（及 video9）。
+  # ⚠️ 旧记录里的 /dev/video4 已过时（现在 video4 是 Gemini335 的流）。
+  rgb_channel: /dev/video8
+
+  # Gemini335 深度相机无 V4L2 通道概念，走 USB 即插即用（Orbbec SDK 枚举），
+  # 故不在此配置通道；如需指定多设备，再补充序列号字段。
+
+valve_task:
+  detector_mode: opencv   # 已知橙色把手工位；不等待当前无响应的 VLM
+  max_attempts: 1          # 闭环下压重试上限（VERIFYING 非目标状态的重压轮数）
+  auto_return_to_travel_pose: false  # 手动收纳姿态尚未校准为可自动回位目标
+  press_calibration_verified: false  # 2026-10-16 reported wood-board contact; revalidate before real press
+  press_travel_m: 0.075    # 下压满行程（米）——标定，范围校验 [0.01, 0.15]
+  approach_offset_m: 0.05  # 压点上方预接近偏置（米）——标定，范围 [0.01, 0.1]
+  capture_settle_s: 5.0    # 运动到位后等臂停稳再拍摄（eye-in-hand 防振动糊片），范围 [0, 30]
+  show_cam_windows: true   # run 期间在 20T 本地屏幕弹 WristCam/EnvCam 双路相机窗口，结束自动关闭
+  hand_eye_file: ""        # 手眼标定文件覆盖（空 = 用 skill 目录 gemini335_hand_eye.json）
+  model_xml: ""            # FK 模型覆盖（空 = 用 dataflow yaml 注入的路径）

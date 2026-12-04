@@ -1,0 +1,16 @@
+Metadata-Version: 2.4
+Name: moveit-arm-dora-node
+Version: 0.1.0
+Summary: SPEC-VENDOR-NODE-V1 dora node wrapping dora-moveit2 (arm + Robotiq gripper)
+Requires-Python: >=3.10
+License-File: LICENSE
+Requires-Dist: dora-rs<0.3,>=0.2.1
+Requires-Dist: pyarrow>=14
+Requires-Dist: httpx>=0.25
+Provides-Extra: runtime
+Requires-Dist: dora-moveit @ git+https://github.com/bobdingAI/dora-moveit2@master ; extra == "runtime"
+Provides-Extra: dev
+Requires-Dist: pytest>=8; extra == "dev"
+Requires-Dist: ruff>=0.4; extra == "dev"
+Requires-Dist: mypy>=1.10; extra == "dev"
+Dynamic: license-file

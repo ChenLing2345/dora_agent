@@ -1,0 +1,41 @@
+__pycache__/
+*.pyc
+*.pyo
+*.egg-info/
+dist/
+build/
+*.egg
+.eggs/
+*.so
+*.dll
+*.backup
+*.bak
+*.log
+
+# Claude Code
+CLAUDE.md
+.claude/
+
+# Planning / course notes — not part of the repo
+course/
+docs/
+
+# IDE
+.vscode/
+.idea/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Output
+out/
+result_captures/
+
+# Old sub-repo (preserved for history reference)
+dora-moveit/
+
+# Not part of this project
+dora-control-lebai/
+lebai/
+hunter_se.zip

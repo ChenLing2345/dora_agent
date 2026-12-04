@@ -1,0 +1,110 @@
+{
+  "name": "adora-nano-valve-operate",
+  "version": "0.1.0",
+  "author": "gosim",
+  "description": "Detect valves and blue handles in photos via Qwen2.5-VL inference service on PC. Can also use an Orbbec 335 aligned RGB-D frame to compute the blue handle operation point and optionally move SO-101 to a pre-approach pose.",
+  "timeout_secs": 300,
+  "requires_network": true,
+  "tools": [
+    {
+      "name": "valve_detect",
+      "description": "MUST be called whenever the user wants to detect/identify valves in a photo or from the camera. Sends the image to the Qwen2.5-VL inference service and returns: valve open/closed state, handle orientation, handle centroid pixel position (robot operation point), and handle pixel length. Pass an image path via {\"image\": \"...\"} or omit to capture from camera video4. Domain rule: handle pointing right = closed, handle pointing down = open.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "image": {
+            "type": "string",
+            "description": "Path to the photo to analyze. If omitted, the skill captures a frame from camera /dev/video4 (on the 20T board)."
+          }
+        },
+        "required": []
+      }
+    },
+    {
+      "name": "valve_move_so101_to_handle",
+      "description": "Capture an aligned RGB-D frame from Orbbec 335, detect the blue valve handle, compute its 3D operation point from depth, transform it to SO-101 base frame using gemini335_hand_eye.json plus live joint FK, and optionally move SO-101 to a safe pre-approach point. Defaults to execute=false; use this first to check whether <0.2m depth is stable before enabling motion.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "execute": {
+            "type": "boolean",
+            "description": "If false, move to the initial detection pose then compute and return coordinates. If true, also move SO-101 to the pre-approach point. Default false."
+          },
+          "move_to_initial": {
+            "type": "boolean",
+            "description": "Move SO-101 to the saved valve detection initial joint pose before capturing RGB-D. Default true; set false only for debugging."
+          },
+          "handle_index": {
+            "type": "integer",
+            "description": "Zero-based index of the detected blue handle to use. Default 0."
+          },
+          "depth_window_px": {
+            "type": "integer",
+            "description": "Radius in pixels around the handle operation point used for median depth. Default 15."
+          },
+          "approach_offset_m": {
+            "type": "number",
+            "description": "Distance in meters to stop before the handle along approach_vector_base. Default 0.04."
+          },
+          "approach_vector_base": {
+            "type": "array",
+            "items": {"type": "number"},
+            "minItems": 3,
+            "maxItems": 3,
+            "description": "Approach direction in SO-101 base frame. The pre-approach point is target minus this unit vector times approach_offset_m. Default [0,0,-1]."
+          }
+        },
+        "required": []
+      }
+    },
+    {
+      "name": "valve_vlm_control_trial",
+      "description": "Experimental safety-bounded VLM control trial for valve operation. Captures Orbbec 335 RGB-D, detects the valve handle, asks the VLM to choose one discrete action (move_to_handle, nudge, retreat, stop), clamps movement to max_step_m, and optionally executes via SO-101 bridge. Defaults to execute=false. Use only in a controlled scene.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "goal": {
+            "type": "string",
+            "description": "Target valve goal, usually open or closed. Default open."
+          },
+          "execute": {
+            "type": "boolean",
+            "description": "If false, move to the initial detection pose then produce the VLM action plan and coordinates. If true, also execute allowed small motions. Default false."
+          },
+          "move_to_initial": {
+            "type": "boolean",
+            "description": "Move SO-101 to the saved valve detection initial joint pose before the first perception-action step. Default true; set false only for debugging."
+          },
+          "max_steps": {
+            "type": "integer",
+            "description": "Maximum perception-action iterations. Clamped to 1-10. Default 3."
+          },
+          "max_step_m": {
+            "type": "number",
+            "description": "Maximum allowed VLM-requested nudge/retreat step in meters. Clamped to <=0.02. Default 0.01."
+          },
+          "handle_index": {
+            "type": "integer",
+            "description": "Zero-based index of the detected blue handle to use. Default 0."
+          },
+          "depth_window_px": {
+            "type": "integer",
+            "description": "Radius in pixels around the handle operation point used for median depth. Default 15."
+          },
+          "approach_offset_m": {
+            "type": "number",
+            "description": "Distance in meters to stop before the handle along approach_vector_base. Default 0.04."
+          },
+          "approach_vector_base": {
+            "type": "array",
+            "items": {"type": "number"},
+            "minItems": 3,
+            "maxItems": 3,
+            "description": "Approach direction in SO-101 base frame. Default [0,0,-1]."
+          }
+        },
+        "required": []
+      }
+    }
+  ]
+}

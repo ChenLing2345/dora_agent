@@ -1,0 +1,46 @@
+{
+  "_comment": "SO-101 scaled 1.14x hardware backend manifest. Incremental variant of so101-hw.json; same LeRobot/Feetech control contract, enlarged geometry.",
+  "lerobot_class": "lerobot.robots.so_follower.SO101Follower",
+  "robot_id": "SO101_1.14x",
+  "port": "/dev/ttyACM0",
+  "use_degrees": true,
+  "num_joints": 5,
+  "arm_qpos_start": 7,
+  "gripper_slots": 1,
+  "motor_names": [
+    "shoulder_pan",
+    "shoulder_lift",
+    "elbow_flex",
+    "wrist_flex",
+    "wrist_roll"
+  ],
+  "gripper_name": "gripper",
+  "arm_home": [
+    0.0,
+    -1.0,
+    1.0,
+    0.0,
+    0.0
+  ],
+  "signs": [
+    1,
+    1,
+    1,
+    1,
+    1
+  ],
+  "offsets": [
+    0,
+    0,
+    0,
+    0,
+    0
+  ],
+  "grip_open_w": 0.06839999999999999,
+  "grip_open_pct": 100.0,
+  "grip_closed_pct": 0.0,
+  "max_relative_target": 10.0,
+  "hold_full_orientation": false,
+  "resync_after_failures": 3,
+  "calibration_dir": "/home/HwHiAiUser/calibrate-so101/.calibration"
+}

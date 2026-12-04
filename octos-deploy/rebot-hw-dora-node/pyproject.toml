@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "rebot-hw-dora-node"
+version = "0.1.0"
+description = "reBotArm B601-DM hardware execution backend for dora — sim-swappable with mujoco_sim"
+requires-python = ">=3.10"
+dependencies = [
+    "numpy",
+    "pyarrow",
+    "dora-rs>=0.2.1,<0.3",
+]
+
+# The real motor SDK is an optional extra so the package (and its pure logic +
+# tests) imports without hardware. Install on the robot:  pip install -e .[hardware]
+[project.optional-dependencies]
+hardware = [
+    "reBotArm_control_py @ git+https://github.com/vectorBH6/reBotArm_control_py.git",
+]
+
+[tool.setuptools]
+packages = ["rebot_hw_node"]

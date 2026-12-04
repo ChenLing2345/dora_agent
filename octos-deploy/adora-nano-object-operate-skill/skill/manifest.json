@@ -1,0 +1,34 @@
+{
+  "name": "adora-nano-object-operate",
+  "version": "0.1.0",
+  "description": "Object operate closed loop: move SO-101 to detect pose, capture with Orbbec 335, VLM detects the target object (default screwdriver), VLM picks grasp point, arm grasps and places into basket, VLM verifies. Triggers: 螺丝刀, 物料识别, 抓取, 放置, 物体操作",
+  "tools": [
+    {
+      "name": "object_operate_loop",
+      "description": "VLM-driven object grasp and place loop: detect object, grasp it, place it into the basket. Params: target_object (default 'screwdriver'), dry_run (detect=only detect, arm=grasp only, none=full loop), max_attempts.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "target_object": {
+            "type": "string",
+            "default": "screwdriver"
+          },
+          "dry_run": {
+            "type": "string",
+            "enum": [
+              "detect",
+              "arm",
+              "trial",
+              "none"
+            ],
+            "default": "none"
+          },
+          "max_attempts": {
+            "type": "integer",
+            "default": 3
+          }
+        }
+      }
+    }
+  ]
+}

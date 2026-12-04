@@ -1,0 +1,113 @@
+#include "nav2_rpp_port/terminal_pose_controller.hpp"
+#include <cstdlib>
+#include <iostream>
+
+using namespace nav2_rpp_port;
+
+namespace {
+void Require(bool condition, const char *message) {
+  if (!condition) {
+    std::cerr << message << std::endl;
+    std::exit(1);
+  }
+}
+}
+
+int main() {
+  TerminalPoseConfig config;
+  config.goal_tolerance = 0.03;
+  config.alignment_release_tolerance = 0.04;
+  config.max_angular_speed = 0.12;
+  config.angular_gain = 0.60;
+  config.approach_radius = 0.10;
+  config.collision_radius = 0.18;
+  TerminalPoseController controller(config);
+  const Pose2D goal{0.0, 0.0, 0.0};
+
+  const auto outside = controller.compute(Pose2D{-0.11, 0.0, 0.0}, goal, {});
+  Require(!outside.active, "controller must not replace RPP outside 10 cm");
+
+  const auto approach = controller.compute(Pose2D{-0.04, 0.0, 0.0}, goal, {});
+  Require(approach.active && approach.valid,
+          "4 cm grid-path gap must use precision control");
+  Require(approach.mode == "TERMINAL_APPROACH" && approach.command.vx > 0.0,
+          "precision control must continue toward the exact goal");
+
+  const auto reached = controller.compute(Pose2D{-0.02, 0.0, 0.01}, goal, {});
+  Require(reached.active && reached.valid && reached.reached,
+          "pose inside position and yaw tolerances must be reached");
+
+  TerminalPoseController jitter_controller(config);
+  const auto alignment_started =
+      jitter_controller.compute(Pose2D{-0.02, 0.0, -1.0}, goal, {});
+  Require(alignment_started.mode == "ALIGN_GOAL" &&
+              alignment_started.command.wz > 0.0,
+          "entering goal tolerance must start final-yaw alignment");
+  Require(alignment_started.command.wz <= 0.12,
+          "final-yaw alignment must respect its low-speed limit");
+  const auto alignment_jittered =
+      jitter_controller.compute(Pose2D{-0.035, 0.0, -1.0}, goal, {});
+  Require(alignment_jittered.mode == "ALIGN_GOAL" &&
+              alignment_jittered.command.wz > 0.0,
+          "small position jitter must not leave final-yaw alignment");
+  const auto alignment_drifted =
+      jitter_controller.compute(Pose2D{-0.06, 0.0, 0.0}, goal, {});
+  Require(!alignment_drifted.reached &&
+              alignment_drifted.mode == "TERMINAL_APPROACH",
+          "yaw alignment drift beyond hysteresis must re-approach the goal");
+
+  TerminalPoseController strict_reached_controller(config);
+  strict_reached_controller.compute(Pose2D{-0.02, 0.0, -1.0}, goal, {});
+  const auto yaw_aligned_but_position_wrong =
+      strict_reached_controller.compute(Pose2D{-0.06, 0.0, 0.0}, goal, {});
+  Require(!yaw_aligned_but_position_wrong.reached,
+          "aligned yaw must never hide an out-of-tolerance position");
+  const auto alignment_released =
+      jitter_controller.compute(Pose2D{0.09, 0.02, -1.0}, goal, {});
+  Require(alignment_released.mode == "TERMINAL_ROTATE" &&
+              alignment_released.command.wz < 0.0,
+          "position error beyond hysteresis must release final-yaw alignment");
+
+  TerminalPoseController rotate_controller(config);
+  const auto rotate =
+      rotate_controller.compute(Pose2D{-0.04, 0.0, 1.0}, goal, {});
+  Require(rotate.active && rotate.valid && rotate.mode == "TERMINAL_ROTATE",
+          "controller must rotate toward the goal before translating");
+  Require(rotate.command.vx == 0.0 && rotate.command.wz < 0.0,
+          "bearing correction must rotate in the shortest direction");
+
+  TerminalPoseController obstacle_controller(config);
+  const auto blocked = obstacle_controller.compute(
+      Pose2D{-0.04, 0.0, 0.0}, goal, {ObstaclePoint{0.19, 0.0}});
+  Require(blocked.active && !blocked.valid && blocked.mode == "BLOCKED",
+          "an obstacle inside the 18 cm swept radius must stop motion");
+  Require(blocked.reason == "terminal_collision",
+          "collision stop must expose a non-latched reason");
+
+  const auto recovered =
+      obstacle_controller.compute(Pose2D{-0.04, 0.0, 0.0}, goal, {});
+  Require(recovered.valid && recovered.command.vx > 0.0,
+          "a clear scan must recover without restarting the controller");
+
+  TerminalPoseConfig rectangular_config = config;
+  rectangular_config.collision_radius = 0.33;
+  rectangular_config.footprint_half_length = 0.185;
+  rectangular_config.footprint_half_width = 0.30;
+  rectangular_config.safety_margin = 0.03;
+  TerminalPoseController rectangular_controller(rectangular_config);
+  const auto front_clear = rectangular_controller.compute(
+      Pose2D{-0.04, 0.0, 0.0}, goal, {ObstaclePoint{0.25, 0.0}});
+  Require(front_clear.valid,
+          "rectangular footprint must not apply the 30 cm half-width ahead");
+
+  TerminalPoseConfig circular_config = config;
+  circular_config.collision_radius = 0.40;
+  circular_config.footprint_half_length = 0.185;
+  circular_config.footprint_half_width = 0.325;
+  circular_config.use_circular_footprint = true;
+  TerminalPoseController circular_controller(circular_config);
+  const auto circle_blocked = circular_controller.compute(
+      Pose2D{-0.04, 0.0, 0.0}, goal, {ObstaclePoint{0.39, 0.0}});
+  Require(!circle_blocked.valid && circle_blocked.mode == "BLOCKED",
+          "circular mode must override the retained self-filter rectangle");
+}

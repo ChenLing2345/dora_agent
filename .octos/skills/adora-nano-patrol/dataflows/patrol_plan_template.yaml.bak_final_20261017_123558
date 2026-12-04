@@ -1,0 +1,85 @@
+# 自动巡检计划（patrol skill 配置模板）
+# 部署位置：20T /home/HwHiAiUser/.octos/skills/adora-nano-patrol/dataflows/patrol_plan_template.yaml
+#
+# 配置/代码边界：巡检内容（站序/点位/工具/参数/重试/超时）与工具→main 路径映射
+# 全部在本文件；代码里只有"先导航 → 再任务 → 失败分流 → 记录"的不可变骨架。
+# 点位坐标不在这里——那在导航栈 waypoints.yaml（dora-point save <点位名> 生成）。
+# 本文件全部字段都有默认值（见 patrol_nodes/plan.py），本模板已写出常用值。
+
+# 校准完成并现场核对所有任务后才允许实体巡检；dry_run 可先验证计划。
+mission_ready: true
+
+# 工具→skill main 映射：模板自带 4 条默认值，可覆盖（改 main 路径不必重写 skill）
+# preflight 会校验每个被引用工具的 main 存在 + 可执行（只静态检查、绝不 spawn——臂类 main 无工具分派）
+tools:
+  navigate_to_waypoint: {skill: adora-nano-navigation, main: /home/HwHiAiUser/.octos/skills/adora-nano-navigation/main}
+  valve_operate_loop:   {skill: adora-nano-valve-operate, main: /home/HwHiAiUser/.octos/skills/adora-nano-valve-operate/main}
+  object_operate_loop:  {skill: adora-nano-object-operate, main: /home/HwHiAiUser/.octos/skills/adora-nano-object-operate/main}
+  meter_detect:         {skill: adora-nano-meter-detect, main: /home/HwHiAiUser/.octos/skills/adora-nano-meter-detect/main}
+
+timeouts:
+  navigate_s: 700          # 必须 > nav skill 内部 660s 超时，否则 patrol 先杀子进程拿不到终态
+  station_default_s: 960   # 站未写 timeout_s 时用它（> valve 闭环 900s）
+  station_max_s: 1800      # 硬上限：任何站的有效超时都不得越过（配置校验会拒绝）
+  nav_recover_wait_s: 120  # 导航失败确认是瞬态后，等当前 goal 自己出终态的上限
+                           # （导航可靠性调整：BLOCKED 等终态可能是瞬态，会重规划回 RUNNING）
+
+failure_policy:
+  nav_retries: 1                    # 仅 BLOCKED/TIMEOUT 终态重试一次；定位丢失等立即停车
+  station_retries_default: 0        # 全局不兜底重试；各站用 retries 显式配置
+  on_station_exhausted: skip        # 单站任务失败写报告并继续，避免中断整轮比赛流程
+  verify_localization_first: false  # 定位分数>0 才出发的预检（默认 true 防盲跑）。
+                                    # 已关：SLAM 分数语义不适用（分数恒 0），且
+                                    # nav_supervisor 自身有定位丢失停车/阻塞检测，
+                                    # patrol 导航失败也会整场 ABORT——双层兜底
+  nav_transient_check: true         # 导航失败先做瞬态确认（同一终态稳定 0.6s 才算真失败；
+                                    # 瞬态则等当前 goal 出终态，REACHED 直接算成功），
+                                    # false = 完全退回"报告失败即失败"的旧行为
+
+report:
+  dir: /home/HwHiAiUser/Pictures/patrol_results   # patrol_latest.txt/.md + 照片归档目录
+  archive_photos: true                            # 每站照片/结果文件复制进报告目录（失败也归档）
+
+# ⚠️ 修改点：站序 / 点位名 / 工具 / 参数 / 重试次数按当天演示内容改。
+# waypoint 必须是导航栈 waypoints.yaml 里存过的点位名（start 或 point1..point4）；
+# tool 必须是上面 tools 段的键；params 原样喂给工具 stdin（各 skill 自己的参数约定）。
+stations:
+  - station: valve                      # 站名，进报告
+    waypoint: point1
+    tool: valve_operate_loop
+    enabled: true
+    task_enabled: false                 # 只到 point1 停留，不调用阀门机械臂任务
+    pause_s: 2
+    on_nav_failure: skip
+    on_failure: skip
+    params: {target_state: open, decision: rule, dry_run: none}
+    timeout_s: 960                      # 可省（缺省 timeouts.station_default_s），上限 station_max_s
+    retries: 0                          # 按压失败不自动重发整项任务
+    archive:                            # 可省/可空 = 用 tool 内置归档表
+      - /tmp/valve_task_result.json
+  - station: meter
+    waypoint: point2
+    tool: meter_detect
+    on_nav_failure: skip
+    on_failure: skip
+    params: {}
+    timeout_s: 180
+    retries: 0
+  - station: screwdriver
+    waypoint: point3
+    tool: object_operate_loop
+    params: {phase: pick, target_object: screwdriver, dry_run: none, max_attempts: 1}
+    timeout_s: 240
+    retries: 0
+    on_nav_failure: skip
+    on_failure: skip
+  - station: basket
+    waypoint: point4
+    tool: object_operate_loop
+    params: {phase: place, target_object: screwdriver, dry_run: none}
+    timeout_s: 120
+    retries: 0
+    on_nav_failure: skip
+    on_failure: skip
+
+return_to_start: true                   # 全部站跑完导航回 start（末站就在 start 则跳过）

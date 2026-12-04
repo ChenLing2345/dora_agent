@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+source /usr/local/miniconda3/etc/profile.d/conda.sh
+conda activate gosim
+
+ADORA_NAV_BIN="${ADORA_NAV_BIN:-/home/HwHiAiUser/.conda/envs/gosim/bin/dora-nav}"
+if [[ ! -x "$ADORA_NAV_BIN" ]]; then
+  echo "adora-navigation: dora-nav executable unavailable: $ADORA_NAV_BIN" >&2
+  exit 127
+fi
+exec "$ADORA_NAV_BIN" "$@"

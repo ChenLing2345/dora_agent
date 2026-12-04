@@ -1,0 +1,867 @@
+use crate::{
+    log_subscriber::LogSubscriber,
+    run::{SpawnedDataflow, resolve_daemon, spawn_dataflow},
+    state::{
+        self, ArchivedDataflow, CachedResult, DaemonConnection, DaemonConnections, RunningBuild,
+        RunningDataflow,
+    },
+    topic_subscriber::TopicSubscriber,
+};
+use dora_core::{
+    config::{NodeId, OperatorId},
+    descriptor::DescriptorExt,
+    uhlc::{self, HLC},
+};
+use dora_message::{
+    BuildId, SessionId,
+    common::{DaemonId, GitSource},
+    coordinator_to_cli::{DataflowResult, LogMessage},
+    coordinator_to_daemon::{BuildDataflowNodes, DaemonCoordinatorEvent, Timestamped},
+    daemon_to_coordinator::{DaemonCoordinatorReply, DataflowDaemonResult},
+    descriptor::{Descriptor, ResolvedNode},
+};
+use eyre::{ContextCompat, WrapErr, bail, eyre};
+use futures::future::join_all;
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap},
+    path::PathBuf,
+    time::Duration,
+};
+use uuid::Uuid;
+
+const MAX_TOPIC_DEBUG_PAYLOAD_BYTES: usize = 64 * 1024 * 1024;
+
+// Resolve the dataflow name.
+pub(crate) fn resolve_name(
+    name: String,
+    running_dataflows: &HashMap<Uuid, RunningDataflow>,
+    archived_dataflows: &indexmap::IndexMap<Uuid, ArchivedDataflow>,
+) -> eyre::Result<Uuid> {
+    let uuids: Vec<_> = running_dataflows
+        .iter()
+        .filter(|(_, v)| v.name.as_deref() == Some(name.as_str()))
+        .map(|(k, _)| k)
+        .copied()
+        .collect();
+    let archived_uuids: Vec<_> = archived_dataflows
+        .iter()
+        .filter(|(_, v)| v.name.as_deref() == Some(name.as_str()))
+        .map(|(k, _)| k)
+        .copied()
+        .collect();
+
+    if uuids.is_empty() {
+        if archived_uuids.is_empty() {
+            bail!("no dataflow with name `{name}`");
+        } else if let [uuid] = archived_uuids.as_slice() {
+            Ok(*uuid)
+        } else {
+            bail!(
+                "multiple archived dataflows found with name `{name}`, Please provide the UUID instead."
+            );
+        }
+    } else if let [uuid] = uuids.as_slice() {
+        Ok(*uuid)
+    } else {
+        bail!("multiple dataflows found with name `{name}`");
+    }
+}
+
+pub(crate) async fn send_log_message(
+    log_subscribers: &mut Vec<LogSubscriber>,
+    message: &LogMessage,
+) {
+    for subscriber in log_subscribers.iter_mut() {
+        let send_result =
+            tokio::time::timeout(Duration::from_millis(100), subscriber.send_message(message));
+
+        if send_result.await.is_err() {
+            subscriber.close();
+        }
+    }
+    log_subscribers.retain(|s| !s.is_closed());
+}
+
+pub(crate) async fn send_topic_frames(
+    topic_subscribers: &mut BTreeMap<Uuid, TopicSubscriber>,
+    subscription_ids: Vec<Uuid>,
+    payload: Vec<u8>,
+) {
+    if payload.len() > MAX_TOPIC_DEBUG_PAYLOAD_BYTES {
+        tracing::warn!(
+            "dropping oversized topic debug payload ({} bytes) for {} subscription(s)",
+            payload.len(),
+            subscription_ids.len()
+        );
+        return;
+    }
+    let shared_payload: std::sync::Arc<[u8]> = payload.into();
+    const MAX_CONSECUTIVE_TOPIC_SEND_TIMEOUTS: usize = 100;
+    for subscription_id in subscription_ids {
+        if let Some(subscriber) = topic_subscribers.get_mut(&subscription_id) {
+            let frame = crate::topic_subscriber::TopicFrame {
+                subscription_id,
+                payload: shared_payload.clone(),
+            };
+            let send_result =
+                tokio::time::timeout(Duration::from_millis(100), subscriber.send_frame(frame))
+                    .await;
+            match send_result {
+                Ok(Ok(())) => {
+                    subscriber.reset_timeout_streak();
+                }
+                Ok(Err(_)) => {
+                    subscriber.close();
+                }
+                Err(_) => {
+                    let timeouts = subscriber.record_timeout();
+                    if timeouts >= MAX_CONSECUTIVE_TOPIC_SEND_TIMEOUTS {
+                        tracing::warn!(
+                            %subscription_id,
+                            timeouts,
+                            "closing slow topic debug subscriber after repeated send timeouts"
+                        );
+                        subscriber.close();
+                    } else {
+                        tracing::warn!(
+                            %subscription_id,
+                            timeouts,
+                            "timed out sending topic debug frame to CLI subscriber; keeping subscription active"
+                        );
+                    }
+                }
+            }
+        }
+    }
+    topic_subscribers.retain(|_, s| !s.is_closed());
+}
+
+pub(crate) fn dataflow_result(
+    results: &BTreeMap<DaemonId, DataflowDaemonResult>,
+    dataflow_uuid: Uuid,
+    clock: &uhlc::HLC,
+) -> DataflowResult {
+    let mut node_results = BTreeMap::new();
+    for result in results.values() {
+        node_results.extend(result.node_results.clone());
+        if let Err(err) = clock.update_with_timestamp(&result.timestamp) {
+            tracing::warn!("failed to update HLC: {err}");
+        }
+    }
+
+    DataflowResult {
+        uuid: dataflow_uuid,
+        timestamp: clock.new_timestamp(),
+        node_results,
+    }
+}
+
+pub(crate) async fn handle_destroy(
+    running_dataflows: &mut HashMap<Uuid, RunningDataflow>,
+    daemon_connections: &mut DaemonConnections,
+    abortable_events: &futures::stream::AbortHandle,
+    clock: &HLC,
+    store: &dyn dora_coordinator_store::CoordinatorStore,
+) -> Result<(), eyre::ErrReport> {
+    abortable_events.abort();
+    // Persist Stopping for all running dataflows before sending stop messages.
+    for dataflow in running_dataflows.values_mut() {
+        if let Err(e) = dataflow
+            .make_record(dora_coordinator_store::DataflowStatus::Stopping)
+            .and_then(|r| store.put_dataflow(&r))
+        {
+            tracing::warn!("failed to persist dataflow stopping on destroy: {e}");
+        }
+    }
+    for dataflow_uuid in running_dataflows.keys().cloned().collect::<Vec<_>>() {
+        if let Err(e) = stop_dataflow(
+            running_dataflows,
+            dataflow_uuid,
+            daemon_connections,
+            clock.new_timestamp(),
+            None,
+            false,
+        )
+        .await
+        {
+            tracing::warn!("failed to stop dataflow {dataflow_uuid} during destroy: {e:#}");
+        }
+    }
+
+    destroy_daemons(daemon_connections, clock.new_timestamp()).await?;
+    // Brief grace period so daemons have time to flush final messages and
+    // close their WS connections before the coordinator shuts down the
+    // listener. Without this, daemons see "Connection refused" when they
+    // try to send a final acknowledgement or reconnect during teardown.
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    Ok(())
+}
+
+pub(crate) async fn send_heartbeat_message(
+    connection: &mut DaemonConnection,
+    timestamp: uhlc::Timestamp,
+) -> eyre::Result<()> {
+    let message = serde_json::to_vec(&Timestamped {
+        inner: DaemonCoordinatorEvent::Heartbeat,
+        timestamp,
+    })
+    .context("Could not serialize heartbeat message")?;
+
+    connection
+        .send(&message)
+        .await
+        .wrap_err("failed to send heartbeat message to daemon")
+}
+
+pub(crate) async fn stop_dataflow<'a>(
+    running_dataflows: &'a mut HashMap<Uuid, RunningDataflow>,
+    dataflow_uuid: Uuid,
+    daemon_connections: &mut DaemonConnections,
+    timestamp: uhlc::Timestamp,
+    grace_duration: Option<Duration>,
+    force: bool,
+) -> eyre::Result<&'a mut RunningDataflow> {
+    let Some(dataflow) = running_dataflows.get_mut(&dataflow_uuid) else {
+        bail!("no known running dataflow found with UUID `{dataflow_uuid}`")
+    };
+
+    let message = serde_json::to_vec(&Timestamped {
+        inner: DaemonCoordinatorEvent::StopDataflow {
+            dataflow_id: dataflow_uuid,
+            grace_duration,
+            force,
+        },
+        timestamp,
+    })?;
+
+    for daemon_id in &dataflow.daemons {
+        let daemon_connection = daemon_connections
+            .get_mut(daemon_id)
+            .wrap_err("no daemon connection")?;
+
+        let reply_raw = daemon_connection
+            .send_and_receive(&message)
+            .await
+            .wrap_err("failed to send/receive stop message")?;
+        match serde_json::from_slice(&reply_raw)
+            .wrap_err("failed to deserialize stop reply from daemon")?
+        {
+            DaemonCoordinatorReply::StopResult(result) => result
+                .map_err(|e| eyre!(e))
+                .wrap_err("failed to stop dataflow")?,
+            other => bail!("unexpected reply after sending stop: {other:?}"),
+        }
+    }
+
+    tracing::info!("successfully send stop dataflow `{dataflow_uuid}` to all daemons");
+
+    Ok(dataflow)
+}
+
+pub(crate) async fn reload_dataflow(
+    running_dataflows: &HashMap<Uuid, RunningDataflow>,
+    dataflow_id: Uuid,
+    node_id: NodeId,
+    operator_id: Option<OperatorId>,
+    daemon_connections: &mut DaemonConnections,
+    timestamp: uhlc::Timestamp,
+) -> eyre::Result<()> {
+    let Some(dataflow) = running_dataflows.get(&dataflow_id) else {
+        bail!("No running dataflow found with UUID `{dataflow_id}`")
+    };
+    let message = serde_json::to_vec(&Timestamped {
+        inner: DaemonCoordinatorEvent::ReloadDataflow {
+            dataflow_id,
+            node_id,
+            operator_id,
+        },
+        timestamp,
+    })?;
+
+    for machine_id in &dataflow.daemons {
+        let daemon_connection = daemon_connections
+            .get_mut(machine_id)
+            .wrap_err("no daemon connection")?;
+
+        let reply_raw = daemon_connection
+            .send_and_receive(&message)
+            .await
+            .wrap_err("failed to send/receive reload message")?;
+        match serde_json::from_slice(&reply_raw)
+            .wrap_err("failed to deserialize reload reply from daemon")?
+        {
+            DaemonCoordinatorReply::ReloadResult(result) => result
+                .map_err(|e| eyre!(e))
+                .wrap_err("failed to reload dataflow")?,
+            other => bail!("unexpected reply after sending reload: {other:?}"),
+        }
+    }
+    tracing::info!("successfully reloaded dataflow `{dataflow_id}`");
+
+    Ok(())
+}
+
+/// Send a single-node command (restart or stop) to the appropriate daemon.
+async fn dispatch_node_command(
+    running_dataflows: &HashMap<Uuid, RunningDataflow>,
+    dataflow_id: Uuid,
+    node_id: &NodeId,
+    event: DaemonCoordinatorEvent,
+    daemon_connections: &mut DaemonConnections,
+    timestamp: uhlc::Timestamp,
+    action: &str,
+) -> eyre::Result<DaemonCoordinatorReply> {
+    let Some(dataflow) = running_dataflows.get(&dataflow_id) else {
+        bail!("No running dataflow found with UUID `{dataflow_id}`")
+    };
+    let daemon_id = dataflow
+        .node_to_daemon
+        .get(node_id)
+        .with_context(|| format!("node `{node_id}` not found in dataflow `{dataflow_id}`"))?;
+
+    let message = serde_json::to_vec(&Timestamped {
+        inner: event,
+        timestamp,
+    })?;
+
+    let daemon_connection = daemon_connections
+        .get_mut(daemon_id)
+        .wrap_err("no daemon connection")?;
+    let reply_raw = daemon_connection
+        .send_and_receive(&message)
+        .await
+        .wrap_err_with(|| format!("failed to send/receive {action} node message"))?;
+    serde_json::from_slice(&reply_raw)
+        .wrap_err_with(|| format!("failed to deserialize {action} node reply"))
+}
+
+pub(crate) async fn restart_node(
+    running_dataflows: &HashMap<Uuid, RunningDataflow>,
+    dataflow_id: Uuid,
+    node_id: NodeId,
+    grace_duration: Option<Duration>,
+    daemon_connections: &mut DaemonConnections,
+    timestamp: uhlc::Timestamp,
+) -> eyre::Result<()> {
+    let reply = dispatch_node_command(
+        running_dataflows,
+        dataflow_id,
+        &node_id,
+        DaemonCoordinatorEvent::RestartNode {
+            dataflow_id,
+            node_id: node_id.clone(),
+            grace_duration,
+        },
+        daemon_connections,
+        timestamp,
+        "restart",
+    )
+    .await?;
+    match reply {
+        DaemonCoordinatorReply::RestartNodeResult(result) => result
+            .map_err(|e| eyre!(e))
+            .wrap_err("failed to restart node")?,
+        other => bail!("unexpected reply after sending restart node: {other:?}"),
+    }
+    tracing::info!("successfully restarted node `{node_id}` in dataflow `{dataflow_id}`");
+    Ok(())
+}
+
+pub(crate) async fn stop_node(
+    running_dataflows: &HashMap<Uuid, RunningDataflow>,
+    dataflow_id: Uuid,
+    node_id: NodeId,
+    grace_duration: Option<Duration>,
+    daemon_connections: &mut DaemonConnections,
+    timestamp: uhlc::Timestamp,
+) -> eyre::Result<()> {
+    let reply = dispatch_node_command(
+        running_dataflows,
+        dataflow_id,
+        &node_id,
+        DaemonCoordinatorEvent::StopNode {
+            dataflow_id,
+            node_id: node_id.clone(),
+            grace_duration,
+        },
+        daemon_connections,
+        timestamp,
+        "stop",
+    )
+    .await?;
+    match reply {
+        DaemonCoordinatorReply::StopNodeResult(result) => result
+            .map_err(|e| eyre!(e))
+            .wrap_err("failed to stop node")?,
+        other => bail!("unexpected reply after sending stop node: {other:?}"),
+    }
+    tracing::info!("successfully stopped node `{node_id}` in dataflow `{dataflow_id}`");
+    Ok(())
+}
+
+/// Pick the daemon that runs `node_id`, for a log request.
+///
+/// For a **running** dataflow the coordinator already records the exact
+/// node→daemon assignment in `node_to_daemon`; that daemon is where the node
+/// was spawned and is authoritative. Re-deriving the daemon from the node's
+/// `deploy.machine` (as the archived path must) is wrong for a node without an
+/// explicit machine when more than one *unnamed* daemon is connected: the
+/// machine-`None` branch collects every unnamed daemon and bails with
+/// "multiple matching daemon connections", making `dora logs` unavailable for
+/// a node that is definitely running on one specific daemon.
+///
+/// Archived dataflows keep no `node_to_daemon` map, so they still fall back to
+/// the machine-based derivation. Archived takes priority when a dataflow id is
+/// somehow present in both, matching the previous behavior.
+fn resolve_log_daemon_id(
+    running_node_to_daemon: Option<&BTreeMap<NodeId, DaemonId>>,
+    archived_nodes: Option<&BTreeMap<NodeId, ResolvedNode>>,
+    dataflow_id: Uuid,
+    node_id: &NodeId,
+    daemon_connections: &DaemonConnections,
+) -> eyre::Result<DaemonId> {
+    if let Some(nodes) = archived_nodes {
+        let machine_ids: Vec<Option<String>> = nodes
+            .values()
+            .filter(|node| node.id == *node_id)
+            .map(|node| node.deploy.as_ref().and_then(|d| d.machine.clone()))
+            .collect();
+
+        let machine_id = match &machine_ids[..] {
+            [machine_id] => machine_id.clone(),
+            [] => bail!("No machine contains {}/{}", dataflow_id, node_id),
+            _ => bail!(
+                "More than one machine contains {}/{}. However, it should only be present on one.",
+                dataflow_id,
+                node_id
+            ),
+        };
+
+        let daemon_ids: Vec<_> = match &machine_id {
+            None => daemon_connections.unnamed().collect(),
+            Some(machine_id) => daemon_connections
+                .get_matching_daemon_id(machine_id)
+                .into_iter()
+                .collect(),
+        };
+        match &daemon_ids[..] {
+            [id] => Ok((*id).clone()),
+            [] => bail!("no matching daemon connections for machine ID `{machine_id:?}`"),
+            _ => bail!("multiple matching daemon connections for machine ID `{machine_id:?}`"),
+        }
+    } else if let Some(node_to_daemon) = running_node_to_daemon {
+        node_to_daemon.get(node_id).cloned().ok_or_else(|| {
+            eyre!("node `{node_id}` is not part of running dataflow `{dataflow_id}`")
+        })
+    } else {
+        bail!("No dataflow found with UUID `{dataflow_id}`")
+    }
+}
+
+pub(crate) async fn retrieve_logs(
+    running_dataflows: &HashMap<Uuid, RunningDataflow>,
+    archived_dataflows: &indexmap::IndexMap<Uuid, ArchivedDataflow>,
+    dataflow_id: Uuid,
+    node_id: NodeId,
+    daemon_connections: &mut DaemonConnections,
+    timestamp: uhlc::Timestamp,
+    tail: Option<usize>,
+) -> eyre::Result<Vec<u8>> {
+    let daemon_id = resolve_log_daemon_id(
+        running_dataflows
+            .get(&dataflow_id)
+            .map(|d| &d.node_to_daemon),
+        archived_dataflows.get(&dataflow_id).map(|d| &d.nodes),
+        dataflow_id,
+        &node_id,
+        daemon_connections,
+    )?;
+
+    let message = serde_json::to_vec(&Timestamped {
+        inner: DaemonCoordinatorEvent::Logs {
+            dataflow_id,
+            node_id: node_id.clone(),
+            tail,
+        },
+        timestamp,
+    })?;
+
+    let daemon_connection = daemon_connections
+        .get_mut(&daemon_id)
+        .wrap_err_with(|| format!("no daemon connection to `{daemon_id}`"))?;
+
+    let reply_raw = daemon_connection
+        .send_and_receive(&message)
+        .await
+        .wrap_err("failed to send/receive logs message")?;
+    let reply_logs = match serde_json::from_slice(&reply_raw)
+        .wrap_err("failed to deserialize logs reply from daemon")?
+    {
+        DaemonCoordinatorReply::Logs(logs) => logs,
+        other => bail!("unexpected reply after sending logs: {other:?}"),
+    };
+    tracing::info!("successfully retrieved logs for `{dataflow_id}/{node_id}`");
+
+    reply_logs.map_err(|err| eyre!(err))
+}
+
+#[allow(clippy::too_many_arguments)]
+#[tracing::instrument(skip(daemon_connections, clock))]
+pub(crate) async fn build_dataflow(
+    build_id: BuildId,
+    session_id: SessionId,
+    dataflow: Descriptor,
+    git_sources: BTreeMap<NodeId, GitSource>,
+    prev_git_sources: BTreeMap<NodeId, GitSource>,
+    local_working_dir: Option<PathBuf>,
+    clock: &HLC,
+    uv: bool,
+    daemon_connections: &mut DaemonConnections,
+) -> eyre::Result<RunningBuild> {
+    let nodes = dataflow.resolve_aliases_and_set_defaults()?;
+
+    // Resolve each node to its target daemon, group git sources by daemon.
+    let mut nodes_by_daemon: BTreeMap<DaemonId, Vec<NodeId>> = BTreeMap::new();
+    let mut git_sources_by_daemon: BTreeMap<DaemonId, BTreeMap<NodeId, GitSource>> =
+        BTreeMap::new();
+    let mut prev_git_sources_by_daemon: BTreeMap<DaemonId, BTreeMap<NodeId, GitSource>> =
+        BTreeMap::new();
+
+    for (node_id, node) in &nodes {
+        let daemon_id = resolve_daemon(daemon_connections, node.deploy.as_ref())?;
+        // A hub-sourced node carries `subdir` / `hub` provenance on its git
+        // source. A daemon too old to understand those fields can't build it,
+        // and the central desugar means it would otherwise fail with an opaque
+        // error on the daemon. Refuse up front with a clear, per-node message
+        // (P2.10) — the version gate alone can't catch this within an rc line
+        // where a pre-hub daemon and a hub-aware coordinator share a version.
+        if let Some(gs) = git_sources.get(node_id)
+            && (gs.subdir.is_some() || gs.hub.is_some())
+            && !daemon_connections.supports_hub_sources(&daemon_id)
+        {
+            eyre::bail!(
+                "node `{node_id}` is a hub package (or a monorepo `subdir` git node), but \
+                 daemon `{daemon_id}` is too old to build it — it does not support hub \
+                 `subdir`/`hub:` git sources. Upgrade that daemon to a dora build with hub support."
+            );
+        }
+        nodes_by_daemon
+            .entry(daemon_id.clone())
+            .or_default()
+            .push(node_id.clone());
+        if let Some(gs) = git_sources.get(node_id) {
+            git_sources_by_daemon
+                .entry(daemon_id.clone())
+                .or_default()
+                .insert(node_id.clone(), gs.clone());
+        }
+        if let Some(gs) = prev_git_sources.get(node_id) {
+            prev_git_sources_by_daemon
+                .entry(daemon_id)
+                .or_default()
+                .insert(node_id.clone(), gs.clone());
+        }
+    }
+
+    let mut daemons = BTreeSet::new();
+    for (daemon_id, nodes_on_daemon) in &nodes_by_daemon {
+        tracing::debug!(
+            "Running dataflow build `{build_id}` on daemon `{daemon_id}` (nodes: {nodes_on_daemon:?})"
+        );
+
+        let build_command = BuildDataflowNodes {
+            build_id,
+            session_id,
+            local_working_dir: local_working_dir.clone(),
+            git_sources: git_sources_by_daemon.remove(daemon_id).unwrap_or_default(),
+            prev_git_sources: prev_git_sources_by_daemon
+                .remove(daemon_id)
+                .unwrap_or_default(),
+            dataflow_descriptor: dataflow.clone(),
+            nodes_on_machine: nodes_on_daemon.iter().cloned().collect(),
+            uv,
+        };
+        let message = serde_json::to_vec(&Timestamped {
+            inner: DaemonCoordinatorEvent::Build(build_command),
+            timestamp: clock.new_timestamp(),
+        })?;
+
+        let daemon_connection = daemon_connections
+            .get_mut(daemon_id)
+            .wrap_err_with(|| format!("no daemon connection for daemon `{daemon_id}`"))?;
+
+        let reply_raw = daemon_connection
+            .send_and_receive(&message)
+            .await
+            .wrap_err("failed to send/receive build message")?;
+        match serde_json::from_slice(&reply_raw)
+            .wrap_err("failed to deserialize build reply from daemon")?
+        {
+            DaemonCoordinatorReply::TriggerBuildResult(result) => result
+                .map_err(|e| eyre!(e))
+                .wrap_err("daemon returned an error")?,
+            _ => bail!("unexpected reply"),
+        }
+
+        daemons.insert(daemon_id.clone());
+    }
+
+    tracing::info!("successfully triggered dataflow build `{build_id}`",);
+
+    Ok(RunningBuild {
+        errors: Vec::new(),
+        build_result: CachedResult::default(),
+        buffered_log_messages: Vec::new(),
+        log_subscribers: Vec::new(),
+        pending_build_results: daemons,
+        build_started_at: std::time::Instant::now(),
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn start_dataflow(
+    build_id: Option<BuildId>,
+    session_id: SessionId,
+    dataflow: Descriptor,
+    local_working_dir: Option<PathBuf>,
+    name: Option<String>,
+    daemon_connections: &mut DaemonConnections,
+    clock: &HLC,
+    uv: bool,
+    write_events_to: Option<PathBuf>,
+) -> eyre::Result<RunningDataflow> {
+    let SpawnedDataflow {
+        uuid,
+        daemons,
+        nodes,
+        node_to_daemon,
+    } = spawn_dataflow(
+        build_id,
+        session_id,
+        dataflow.clone(),
+        local_working_dir,
+        daemon_connections,
+        clock,
+        uv,
+        write_events_to,
+    )
+    .await?;
+    Ok(RunningDataflow {
+        uuid,
+        name,
+        descriptor: dataflow,
+        pending_daemons: if daemons.len() > 1 {
+            daemons.clone()
+        } else {
+            BTreeSet::new()
+        },
+        exited_before_subscribe: Default::default(),
+        daemons: daemons.clone(),
+        nodes,
+        node_to_daemon,
+        node_metrics: BTreeMap::new(),
+        node_finalized: BTreeSet::new(),
+        node_stopped_at: BTreeMap::new(),
+        network_metrics: None,
+        spawn_result: CachedResult::default(),
+        stop_reply_senders: Vec::new(),
+        buffered_log_messages: Vec::new(),
+        log_subscribers: Vec::new(),
+        topic_subscribers: BTreeMap::new(),
+        daemon_ack_sequence: daemons.iter().map(|d| (d.clone(), 0)).collect(),
+        pending_spawn_results: daemons,
+        // Capture the spawn-dispatch start time before any per-daemon
+        // spawn RPC has fired so the watchdog can compare against the
+        // earliest meaningful moment. The dispatch itself happened in
+        // `spawn_dataflow` just above; the `Instant::now()` here is at
+        // most a few microseconds late.
+        spawn_started_at: std::time::Instant::now(),
+        created_at: state::now_millis(),
+        store_generation: 0,
+        last_recovery_attempt: BTreeMap::new(),
+        last_replay_attempt: BTreeMap::new(),
+        uv,
+        state_log_sequence: 0,
+        state_log: Vec::new(),
+    })
+}
+
+async fn destroy_daemon(
+    daemon_id: DaemonId,
+    daemon_connection: DaemonConnection,
+    timestamp: uhlc::Timestamp,
+) -> eyre::Result<()> {
+    let message = serde_json::to_vec(&Timestamped {
+        inner: DaemonCoordinatorEvent::Destroy,
+        timestamp,
+    })?;
+
+    let reply_raw = daemon_connection
+        .send_and_receive(&message)
+        .await
+        .wrap_err(format!(
+            "failed to send/receive destroy message to daemon `{daemon_id}`"
+        ))?;
+    match serde_json::from_slice(&reply_raw)
+        .wrap_err("failed to deserialize destroy reply from daemon")?
+    {
+        DaemonCoordinatorReply::DestroyResult { result, .. } => result
+            .map_err(|e| eyre!(e))
+            .wrap_err("failed to destroy dataflow")?,
+        other => bail!("unexpected reply after sending `destroy`: {other:?}"),
+    }
+
+    tracing::info!("successfully destroyed daemon `{daemon_id}`");
+    Ok(())
+}
+
+async fn destroy_daemons(
+    daemon_connections: &mut DaemonConnections,
+    timestamp: uhlc::Timestamp,
+) -> eyre::Result<()> {
+    let futures = daemon_connections
+        .drain()
+        .map(|(daemon_id, daemon_connection)| {
+            destroy_daemon(daemon_id, daemon_connection, timestamp)
+        })
+        .collect::<Vec<_>>();
+    let results: Vec<std::result::Result<(), eyre::Error>> =
+        join_all(futures).await.into_iter().collect::<Vec<_>>();
+    for result in results {
+        result?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::DaemonConnection;
+    use crate::topic_subscriber::TopicSubscriber;
+
+    fn dummy_connection() -> DaemonConnection {
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        DaemonConnection::new(
+            tx,
+            std::sync::Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            BTreeMap::new(),
+        )
+    }
+
+    #[test]
+    fn running_logs_use_node_to_daemon_with_multiple_unnamed_daemons() {
+        // Two unnamed daemons are connected and the target node has no explicit
+        // deploy machine. The machine-based derivation would collect both and
+        // bail; `node_to_daemon` resolves the exact daemon that runs the node.
+        let node = NodeId::from("worker".to_string());
+        let d1 = DaemonId::new(None);
+        let d2 = DaemonId::new(None);
+
+        let mut daemon_connections = DaemonConnections::default();
+        daemon_connections.add(d1.clone(), dummy_connection());
+        daemon_connections.add(d2.clone(), dummy_connection());
+
+        let mut node_to_daemon = BTreeMap::new();
+        node_to_daemon.insert(node.clone(), d2.clone());
+
+        let resolved = resolve_log_daemon_id(
+            Some(&node_to_daemon),
+            None,
+            Uuid::nil(),
+            &node,
+            &daemon_connections,
+        )
+        .expect("running node must resolve to its recorded daemon");
+        assert_eq!(resolved, d2);
+    }
+
+    #[test]
+    fn running_logs_error_when_node_not_in_dataflow() {
+        let node_to_daemon = BTreeMap::new();
+        let daemon_connections = DaemonConnections::default();
+        let err = resolve_log_daemon_id(
+            Some(&node_to_daemon),
+            None,
+            Uuid::nil(),
+            &NodeId::from("ghost".to_string()),
+            &daemon_connections,
+        )
+        .expect_err("a node absent from the dataflow must error");
+        assert!(err.to_string().contains("ghost"), "got: {err}");
+    }
+
+    #[test]
+    fn unknown_dataflow_errors() {
+        let daemon_connections = DaemonConnections::default();
+        let err = resolve_log_daemon_id(
+            None,
+            None,
+            Uuid::nil(),
+            &NodeId::from("n".to_string()),
+            &daemon_connections,
+        )
+        .expect_err("unknown dataflow must error");
+        assert!(err.to_string().contains("No dataflow found"), "got: {err}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn send_topic_frames_resets_timeout_streak_on_successful_send() {
+        let subscription_id = Uuid::new_v4();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        let mut subscriber = TopicSubscriber::new(BTreeMap::new(), tx);
+        // Prime the counter: simulate 3 prior timeouts.
+        assert_eq!(subscriber.record_timeout(), 1);
+        assert_eq!(subscriber.record_timeout(), 2);
+        assert_eq!(subscriber.record_timeout(), 3);
+
+        let mut subscribers = BTreeMap::new();
+        subscribers.insert(subscription_id, subscriber);
+
+        // A real send should succeed (channel has capacity) and reset the streak.
+        send_topic_frames(&mut subscribers, vec![subscription_id], vec![1, 2, 3]).await;
+
+        let frame = rx.try_recv().expect("subscriber should receive frame");
+        assert_eq!(&*frame.payload, &[1u8, 2, 3]);
+        // Streak must be back to 0 after a successful send.
+        assert_eq!(
+            subscribers
+                .get_mut(&subscription_id)
+                .unwrap()
+                .record_timeout(),
+            1
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn send_topic_frames_closes_subscriber_after_100_consecutive_timeouts() {
+        // Capacity 1 + pre-filled + rx never drained = every send_frame times out.
+        // `start_paused = true` makes tokio auto-advance through the 100 × 100ms
+        // timeouts without real wall-clock delay.
+        let subscription_id = Uuid::new_v4();
+        let (tx, _rx_never_drained) = tokio::sync::mpsc::channel(1);
+        tx.send(crate::topic_subscriber::TopicFrame {
+            subscription_id,
+            payload: std::sync::Arc::from(vec![].into_boxed_slice()),
+        })
+        .await
+        .unwrap();
+
+        let subscriber = TopicSubscriber::new(BTreeMap::new(), tx);
+        let mut subscribers = BTreeMap::new();
+        subscribers.insert(subscription_id, subscriber);
+
+        for i in 1..=99 {
+            send_topic_frames(&mut subscribers, vec![subscription_id], vec![0]).await;
+            assert!(
+                subscribers.contains_key(&subscription_id),
+                "subscriber evicted prematurely at iteration {i}"
+            );
+        }
+        // 100th consecutive timeout triggers the close + retain eviction.
+        send_topic_frames(&mut subscribers, vec![subscription_id], vec![0]).await;
+        assert!(
+            !subscribers.contains_key(&subscription_id),
+            "subscriber should be evicted after 100 consecutive timeouts"
+        );
+    }
+}

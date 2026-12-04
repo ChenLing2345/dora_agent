@@ -1,0 +1,4 @@
+#!/bin/bash
+# Wrapper pointing at the gosim conda env (bridge/.venv was lost in reflash).
+# gosim carries all bridge deps via pip install --no-deps -e.
+exec /home/HwHiAiUser/.conda/envs/gosim/bin/python "$@"

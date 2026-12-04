@@ -1,0 +1,64 @@
+# ============================================================
+# object-task.yaml — 可乐识别与放置闭环 dataflow（启动即跑）
+#
+# octos 调 object_operate_loop 工具 = dora run 本 dataflow：
+#   启动即执行一轮检测/抓取/放置（无 HTTP 触发、无常驻），终态后 done 广播
+#   → keepalive 退出 → dora run 判 AllInputsClosed 自拆（相机释放，零 pkill）
+#
+# 依赖（orchestration 节点内自动完成）：
+#   1. bridge（8768）——不健康则 stop/start_bridge.sh 自愈
+#   2. 本机 VLM（8789 /detect-cola、/plan-object-action）——地址见 object_config.yaml
+# ============================================================
+nodes:
+  - id: keepalive
+    path: /home/HwHiAiUser/.conda/envs/gosim/bin/python
+    args: -m object_task_nodes.keepalive_node
+    env:
+      PYTHONPATH: /home/HwHiAiUser/.octos/skills/adora-nano-object-operate
+      # 收 done 消息后退出触发自拆；超时兜底（任务约 2 分钟 + 余量）
+      OBJECT_TASK_KEEPALIVE_S: "5"
+      OBJECT_TASK_KEEPALIVE_TIMEOUT_S: "300"
+    inputs:
+      done: orchestration/done
+    outputs:
+      - tick
+
+  - id: orchestration
+    path: /home/HwHiAiUser/.conda/envs/gosim/bin/python
+    args: -m object_task_nodes.orchestration
+    env:
+      PYTHONPATH: /home/HwHiAiUser/.octos/skills/adora-nano-object-operate
+      VALVE_MODEL_XML: /home/HwHiAiUser/octos-deploy/dora-moveit2/examples/move_group_demo/models/so101_pickplace_hw_scaled_114.xml
+      VALVE_HAND_EYE_FILE: /home/HwHiAiUser/.octos/skills/adora-nano-valve-operate/gemini335_hand_eye.json
+    inputs:
+      keepalive: keepalive/tick
+      capture_result: camera/capture_result
+    outputs:
+      - trigger
+      - done
+
+  - id: camera
+    # 完整复用 adora-nano-valve-operate 的相机节点（含全部真机验证的容错机制：
+    # pipeline 缓存、多条件帧质量检查、reboot+helper 子进程自愈、
+    # PreviewServer 持续消费、STOP 优雅关流）——用户原则：基于 dora
+    # 开发、能复用就复用现成的（2026-09-14）。
+    path: /home/HwHiAiUser/.venvs/orbbec-cam/bin/python
+    args: -m valve_task_nodes.camera_node
+    env:
+      PYTHONPATH: /home/HwHiAiUser/.octos/skills/adora-nano-valve-operate:/home/HwHiAiUser/octos-deploy/octos-dora-bridge/bridge
+      PYTHONPATH_OCTOS_CAMERA: /home/HwHiAiUser/octos-deploy/octos-dora-bridge/bridge
+      VALVE_TASK_CAMERA_PYTHON: /home/HwHiAiUser/.venvs/orbbec-cam/bin/python
+      OCTOS_CAMERA_COLOR_FORMAT: BGR
+      OCTOS_CAMERA_OUTPUT_COLOR_FIX: swap_rb
+      OCTOS_CAMERA_GAIN: "4"
+      VALVE_TASK_CAPTURE_DIR: /tmp/object_task
+      VALVE_TASK_ORBBEC_WARMUP_FRAMES: "45"
+      VALVE_TASK_ORBBEC_TIMEOUT_MS: "5000"
+      VALVE_TASK_ORBBEC_CAPTURE_ATTEMPTS: "30"
+      VALVE_TASK_ORBBEC_REBOOT_WAIT_S: "10"
+      VALVE_TASK_ORBBEC_HELPER_TIMEOUT_S: "60"
+      VALVE_TASK_CAMERA_TIMEOUT_S: "90"
+    inputs:
+      trigger: orchestration/trigger
+    outputs:
+      - capture_result

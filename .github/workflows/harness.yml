@@ -1,0 +1,21 @@
+name: Harness and physics checks
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: octos-deploy/adora-agent-harness
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: sudo apt-get update && sudo apt-get install -y libegl1 libgl1 libopengl0 fonts-dejavu-core
+      - run: python -m pip install -e '.[physics,test]'
+      - run: python -m pytest -q
+        env:
+          MUJOCO_GL: egl
+          OPENBLAS_NUM_THREADS: '1'

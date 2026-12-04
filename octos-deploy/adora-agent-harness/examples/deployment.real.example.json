@@ -1,0 +1,53 @@
+{
+  "robot_id": "adora-10-42-0-61",
+  "calibration_id": "REPLACE_WITH_VERIFIED_CURRENT_ARM_CALIBRATION",
+  "supervisor_url": "http://127.0.0.1:8891",
+  "artifact_dir": "/home/HwHiAiUser/.local/state/adora/harness/evidence",
+  "kimi": {
+    "base_url": "https://api.kimi.com/coding/v1",
+    "model": "kimi-for-coding",
+    "key_env": "KIMI_API_KEY",
+    "reasoning_effort": "low"
+  },
+  "recoveries": [
+    "change_approach",
+    "change_view",
+    "recover_payload",
+    "relocalize_base",
+    "relocalize_target",
+    "reobserve",
+    "reopen_regrasp",
+    "wait_for_clearance",
+    "wait_tracking"
+  ],
+  "skills": [
+    {
+      "directory": "~/.octos/skills/adora-nano-navigation",
+      "allow_tools": [
+        "navigate_to_waypoint"
+      ],
+      "timeout_s": 240
+    },
+    {
+      "directory": "~/.octos/skills/adora-nano-valve-operate",
+      "allow_tools": [
+        "valve_operate_loop"
+      ],
+      "timeout_s": 900
+    },
+    {
+      "directory": "~/.octos/skills/adora-nano-meter-detect",
+      "allow_tools": [
+        "meter_detect"
+      ],
+      "timeout_s": 600
+    },
+    {
+      "directory": "~/.octos/skills/adora-nano-object-operate",
+      "allow_tools": [
+        "object_operate_loop"
+      ],
+      "timeout_s": 900
+    }
+  ]
+}

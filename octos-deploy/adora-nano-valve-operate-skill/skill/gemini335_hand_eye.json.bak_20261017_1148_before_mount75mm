@@ -1,0 +1,29 @@
+{
+  "T_cam_in_wrist": {
+    "rpy": [
+      2.5847,
+      -0.0451,
+      -1.5138
+    ],
+    "translation": [
+      0.0612,
+      0.0133,
+      -0.0381
+    ]
+  },
+  "camera": {
+    "fx": 459.86376953125,
+    "fy": 459.7806701660156,
+    "cx": 426.27410888671875,
+    "cy": 237.7833709716797,
+    "width": 848,
+    "height": 480
+  },
+  "Z_table": -0.0397,
+  "method": "park",
+  "num_poses": 15,
+  "source": "/home/dora/.octos/skills/skills/octos-dora-bridge/skills/so101-depth-pick/calibration/hand_eye_rightboard_converge_summary.json",
+  "verification": {
+    "max_deviation_mm": 2.76
+  }
+}

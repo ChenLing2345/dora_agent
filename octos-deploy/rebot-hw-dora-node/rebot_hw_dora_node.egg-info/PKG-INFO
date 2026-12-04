@@ -1,0 +1,10 @@
+Metadata-Version: 2.4
+Name: rebot-hw-dora-node
+Version: 0.1.0
+Summary: reBotArm B601-DM hardware execution backend for dora — sim-swappable with mujoco_sim
+Requires-Python: >=3.10
+Requires-Dist: numpy
+Requires-Dist: pyarrow
+Requires-Dist: dora-rs<0.3,>=0.2.1
+Provides-Extra: hardware
+Requires-Dist: reBotArm_control_py @ git+https://github.com/vectorBH6/reBotArm_control_py.git ; extra == "hardware"

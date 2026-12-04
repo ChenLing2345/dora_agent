@@ -1,0 +1,15 @@
+vlm_server: http://10.0.0.113:8789
+meter_task:
+  scan_pan_offsets_deg:
+  - -10
+  - 10
+results_dir: ~/Pictures/meter_results
+arm:
+  detect_pose_deg:
+    shoulder_pan: 0.0
+    shoulder_lift: -85.0
+    elbow_flex: 0.0
+    wrist_flex: 85.0
+    wrist_roll: 0.0
+    gripper: 0.0
+  capture_settle_s: 5.0

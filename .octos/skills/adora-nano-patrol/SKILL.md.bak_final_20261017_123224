@@ -1,0 +1,122 @@
+---
+name: adora-nano-patrol
+description: 多点自动巡检：按巡检计划逐站导航（adora-nano）并执行站任务（阀门闭环/仪表识别/螺丝刀抓取与放置），归档照片并生成巡检报告。工具执行本体是 dora run of dataflows/patrol_task.yaml（启动即跑、终态自拆）。Triggers include 巡检, 开始巡检, 自动巡检, 跑一圈, 巡逻, patrol
+version: 0.2.0
+author: gosim
+robot_type: adora-nano+SO101_1.14x
+required_safety_tier: safe_motion
+always: false
+hardware_requirements: 常驻导航数据流 8769（含 MS200 雷达 + adora-nano 底盘，巡逻全程不重启）；SO101_1.14x bridge 8768（各站臂类 skill 自起自愈）；PC VLM 服务 8789（站任务内部使用）
+ready_check:
+  - label: ADORA navigation bridge responds
+    command: curl -fsS -m 2 http://127.0.0.1:8769/healthz
+    timeout_secs: 3
+    retries: 10
+    critical: true
+---
+
+# Patrol Skill（多点自动巡检）
+
+调用本 skill = 执行 `dora run dataflows/patrol_task.yaml`：
+
+```
+octos 调工具 run_patrol（stdin JSON 参数）
+ └─ main（bash 适配层：参数 → /tmp/patrol_params.json → 前台 dora run）
+ └─ dataflow 启动即跑（无 HTTP 触发、无常驻）
+ keepalive（tick 时钟） ⇄ patrol_orchestration（巡检状态机）
+ preflight：8769 healthz + 8768 healthz + 定位分数 + 计划校验 + 工具冒烟
+ → 逐站：子进程调导航 skill main → 子进程调站任务 skill main
+ → 归档照片/结果 → 增量写报告 → 站间检查停止请求
+ 终态：结果写 /tmp/patrol_result.json → 广播 done → 节点退出
+ → keepalive 退出 → dora run 判数据流结束自拆（零 pkill）
+ └─ main 读结果文件 → stdout 结构化 JSON 回传 octos
+```
+
+**无 HTTP 端口、无常驻进程、无进程编排**——main 只是协议适配（bash），巡逻编排、子进程调用与资源释放全在 dataflow 内。站间触发不在 dora 消息层：orchestration 顺序起各 skill 的 main 子进程，**子进程退出就是"这一站结束了"**（同一形态覆盖成功/失败/超时）。
+
+## Tools
+
+### run_patrol
+
+```json
+{"from_station": 0, "dry_run": false}
+```
+
+- `from_station`：从第几站开始（0 起，默认 0）——用于中途重跑、跳过前几站
+- `dry_run`：`true` = 只做 preflight + 计划校验，不导航、不执行站任务（改完计划先这么验）
+
+**本调用会阻塞到整轮巡检结束**（可能几十分钟）：每站导航最长 700s、站任务最长 960s（硬上限 1800s）。返回 envelope：
+
+- `success=true` ⇔ `overall` 为 `ALL_DONE`（全部站成功）或 `DONE`
+- `detail` = 报告 JSON 全文（`overall`/`stations[]`/`started_at`/`finished_at`）
+- `output` = 中文摘要：共几站、成功/失败/中止数、**首处未成功站及其原因**、报告路径
+
+返回 `success=false` 且 `detail.state=NO_RESULT_FILE` 表示 dataflow 根本没跑起来或 orchestration 崩溃未写结果——用 `dora run dataflows/patrol_task.yaml` 前台复现。
+
+### patrol_status
+
+```json
+{}
+```
+
+只读最近一次巡检报告 `~/Pictures/patrol_results/patrol_latest.txt`，返回整轮结果 + 各站状态/耗时。没跑过巡检时 `success=false`、`detail.state=NO_REPORT`，`output` 是"尚无巡检报告"的友好提示（不是错误）。巡检跑着时随时可查（报告是**增量写盘**的，跑到哪站写到哪站）。
+
+### patrol_stop
+
+```json
+{}
+```
+
+写停止标志 `/tmp/patrol_stop`，orchestration 在**下一站间隙**检查到它 → 剩余站记 `SKIPPED`、`overall=ABORTED` 收尾。**当前正在跑的站任务会自然跑完或按其超时结束**——不硬杀机械臂运动中的进程（软件停止≠急停）。没有巡检在跑时只提示并写文件（残留标志会被下次 `run_patrol` 启动时清理）。
+
+## 巡检前置条件
+
+1. **常驻导航数据流（8769）已在跑**——含定位、雷达、底盘、A*、RPP 与安全监督；**巡逻全程不重启它**（重启会丢定位）。
+2. **定位预检可配**：`failure_policy.verify_localization_first`（默认 true）要求 8769 状态里定位分数 >0 才出发；可关（已关——导航栈自身有定位丢失停车/阻塞检测，patrol 导航失败也会整场 ABORT，双层兜底）。本 skill **不做建图、不做初始位姿设置**。
+3. **巡检计划已内嵌在 `dataflows/patrol_task.yaml`**（选手修改面）：站序 / 点位名（必须是导航栈 waypoints.yaml 里存过的名字）/ 工具 / 参数 / 重试次数，全部写在 `patrol_orchestration` 节点 env 的 `PATROL_PLAN_YAML` 里。改完直接 `dora run` 即生效，无需重装。
+4. 各站任务 skill 自己的硬件（SO101_1.14x bridge 8768、Gemini335、VLM 8789）由**站任务 skill 自起自愈**，patrol 不碰它们的内部协议；8768 不健康时 preflight 会警告但臂类站仍会各自尝试自愈。
+
+计划加载优先级：`PATROL_PLAN_FILE`（显式文件覆盖，调试）> `PATROL_PLAN_YAML`（内嵌计划，选手修改面）> `dataflows/patrol_plan_template.yaml`（注释版参考模板，兜底）。
+
+## 安全边界
+
+- **不做建图（mapping）、不设初始位姿、不编辑点位、不改导航参数**——这些只由导航栈负责。
+- **不发送原始速度、不绕过 `nav_supervisor`**；所有运动都走各 skill 的高级工具调用。
+- **导航主动避障**：常驻导航栈用 MS200 雷达持续更新障碍，全局 A* 重规划、局部控制器逐周期检查车体包络；只有旋转受阻时才允许有限后退/横移恢复。patrol 对稳定 `BLOCKED` 或 `TIMEOUT` 最多重发同一点一次；定位丢失、雷达过期、目标无效等不重发。仍不可通行则停车并记录障碍与导航状态，不把失败写成成功。
+- **导航失败先做瞬态确认**（`failure_policy.nav_transient_check: true` 默认开）：nav skill 走 bridge 轮询路径，失败终态可能是瞬态（如 BLOCKED 后 supervisor 重规划回 RUNNING）。patrol 拿到失败后先连采两次状态（间隔 0.6s）：同一终态稳定才算真失败；发现瞬态则轮询等**当前 goal 自己**出终态（上限 `timeouts.nav_recover_wait_s`，默认 120s）——REACHED 直接算导航成功继续站任务（不重发目标、不打断运动），仍失败才走重试/ABORT。一切兜底（确认读不到状态、goal 被换等）都按真失败处理，绝不把失败说成成功。
+- **站任务失败按各站 `on_failure` 分流**：阀门曾误压水管，当前配置 `enabled:false`，巡检从 start 直接前往 point2；报告将阀门记作 `SKIPPED`。将来校准完成再启用时可设置 `on_failure:skip`，但在前往下一点之前须有机械臂已收纳的可验证结果。meter 读数不全返回失败，不能伪装为完整六位。
+- **放置依赖抓取**：`basket.requires_successful_station: screwdriver`。point3 抓取未成功时，point4 在导航前直接记为 `SKIPPED`，不会空爪前往篮子或调用放置动作。
+- **软件停止不是急停**：`patrol_stop` 只在站间生效、不在运动中打断；异常一律**先按实体急停**，再考虑 `patrol_stop`。
+- 站任务内部的安全边界（按压行程、夹持宽度、视野确认）由各 skill 自己的 SKILL.md 约束，patrol 不放松也不代为设定。
+
+## octos 调用指令模板（明确禁止探索环境）
+
+```bash
+octos chat --profile coding-full "直接调用 run_patrol 工具执行巡检，不要探索环境，不要自己写 bash 脚本，等它跑完报告结果。"
+```
+
+一次工具调用跑完全程（阻塞式），LLM 迭代预算零压力。查询进度/中止用 `patrol_status` / `patrol_stop`（两者立即返回）。
+
+**deck 上的三个工具必须加进 `~/.config/octos/config.json` 的 `tool_policy.allow`**，否则 LLM 完全看不到。
+
+## 手动操作（正常不需要）
+
+```bash
+# 20T 前台直接跑（调试：改完计划先 dry_run 验一遍）
+echo '{"dry_run":true}' | bash ~/.octos/skills/adora-nano-patrol/main run_patrol
+
+# 后台跑 + 随时查
+nohup bash ~/.octos/skills/adora-nano-patrol/main run_patrol >/tmp/patrol_run.log 2>&1 &
+echo '{}' | bash ~/.octos/skills/adora-nano-patrol/main patrol_status
+
+# 异常中断残留时强杀（字符类防 pkill 自伤。dataflow 自身不做任何 pkill）
+pkill -f 'patrol[_]nodes'; pkill -f 'dora run.*patrol[_]task.yaml'
+```
+
+数据流 yaml 的路径假设：部署到 `~/.octos/skills/adora-nano-patrol/`（`PYTHONPATH` 指该目录，orchestration 以 `-m patrol_nodes.orchestration` 启动）。换部署路径时需同步改 `dataflows/patrol_task.yaml` 的 `PYTHONPATH`/`path` 与 `dataflows/patrol_plan_template.yaml` 的 main 路径。
+
+## 当前四站计划与未完成校准
+
+计划顺序：point1 阀门（当前禁用并跳过）→ point2 六位数字识别 → point3 `object_operate_loop(phase=pick)` → point4 `object_operate_loop(phase=place)` → start。point2 首张不完整时，读表 Skill 按配置有限转动肩部换视角并再次调用 VLM。point4 放置依赖 point3 的持物记录；部分完成在报告中写 `PARTIAL`。
+
+当前阀门实压、螺丝刀抓取、携带姿态和篮子放置尚未现场复核，读表 Skill 结束后机械臂也未自动回到行驶收纳位。`mission_ready: false` 由计划解析和状态机共同生效，阻止实体巡检出发；`dry_run=true` 只验证计划与服务。完成现场复核、机械臂可命令收纳及站间净空验证后才可把它改为 `true`。无法从室外静态代码检查保证任何现场障碍下都不停车。

@@ -1,0 +1,41 @@
+{
+  "name": "adora-nano-patrol",
+  "version": "0.1.0",
+  "author": "gosim",
+  "description": "自动巡检 skill：按 patrol_plan.yaml 逐站导航 + 执行站任务（阀门/仪表/物体），归档照片并生成巡检报告。提供 run_patrol / patrol_status / patrol_stop 三个工具。",
+  "binary": "main",
+  "timeout_secs": 3600,
+  "requires_network": true,
+  "tools": [
+    {
+      "name": "run_patrol",
+      "description": "执行一次巡检：拉起 dora dataflow，先做前置检查（导航数据流、bridge 健康度、定位是否初始化、巡检计划与各站工具校验），然后按 patrol_plan.yaml 逐站导航并执行站任务，站间检查停止请求；全程归档照片、增量写报告，结束后返回巡检摘要。本调用会一直阻塞到整轮巡检跑完（可能几十分钟）。",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "from_station": {"type": "integer", "description": "从第几个站点开始（0 起，默认 0=从头开始）", "default": 0},
+          "dry_run": {"type": "boolean", "description": "true=只做前置检查和计划校验，不导航、不执行站任务", "default": false}
+        },
+        "required": []
+      }
+    },
+    {
+      "name": "patrol_status",
+      "description": "查询最近一次巡检的状态：读取巡检报告（~/Pictures/patrol_results/patrol_latest.txt），返回整轮结果与各站点的状态、耗时、失败原因。没跑过巡检时返回“尚无巡检报告”。只读，不启动任何东西。",
+      "input_schema": {
+        "type": "object",
+        "properties": {},
+        "required": []
+      }
+    },
+    {
+      "name": "patrol_stop",
+      "description": "请求停止正在执行的巡检：写停止标志文件，当前站任务会自然跑完或按其超时结束，停止在下一站间隙生效（不硬杀机械臂运动中的进程）。若当前没有巡检在跑，只提示并清理该标志。实体急停按钮仍是最高优先级。",
+      "input_schema": {
+        "type": "object",
+        "properties": {},
+        "required": []
+      }
+    }
+  ]
+}

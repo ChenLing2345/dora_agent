@@ -1,0 +1,6 @@
+numpy
+pyarrow
+dora-rs<0.3,>=0.2.1
+
+[hardware]
+reBotArm_control_py @ git+https://github.com/vectorBH6/reBotArm_control_py.git

@@ -1,0 +1,19 @@
+[package]
+name = "rust-dataflow-example-node"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+# See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
+
+[dependencies]
+dora-node-api = { workspace = true, features = ["tracing", "metrics"] }
+eyre = { workspace = true }
+futures = { workspace = true }
+fastrand = "2.4.1"
+tokio = { workspace = true, features = ["rt-multi-thread", "time", "macros"] }
+tracing = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

@@ -1,0 +1,19 @@
+[package]
+name = "dora-point"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.75"
+
+[dependencies]
+clap = { version = "=4.5.4", features = ["derive"] }
+indexmap = "=2.2.6"
+serde = { version = "=1.0.197", features = ["derive"] }
+serde_json = "=1.0.115"
+serde_yaml = "=0.9.34"
+
+[dev-dependencies]
+tempfile = "=3.10.1"
+
+[[bin]]
+name = "dora-point"
+path = "src/main.rs"

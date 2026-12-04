@@ -1,0 +1,27 @@
+{
+  "name": "adora-nano-navigation",
+  "version": "0.3.13",
+  "author": "adora",
+  "description": "Navigate to one saved waypoint in the current map and wait for the matching navigation result; physical task alignment is checked separately.",
+  "binary": "main",
+  "timeout_secs": 240,
+  "requires_network": true,
+  "tools": [
+    {
+      "name": "navigate_to_waypoint",
+      "description": "Navigate to a named waypoint saved in the current map. REACHED confirms estimated base pose within configured tolerance; inspect task target separately.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "waypoint": {
+            "type": "string",
+            "enum": ["start", "point1", "point2", "point3", "point4"],
+            "description": "Saved absolute waypoint name"
+          }
+        },
+        "required": ["waypoint"],
+        "additionalProperties": false
+      }
+    }
+  ]
+}

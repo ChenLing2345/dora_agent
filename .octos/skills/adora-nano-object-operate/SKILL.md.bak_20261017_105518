@@ -1,0 +1,64 @@
+---
+name: adora-nano-object-operate
+description: Point3 screwdriver pickup and Point4 basket placement. Use object_operate_loop with phase=pick at point3 and phase=place at point4. Physical action is blocked until the corresponding calibration flags are verified.
+version: 0.2.0
+author: gosim
+always: false
+hardware_requirements: SO101 bridge 8768, Gemini335 camera, VLM 8789 at 10.0.0.113
+---
+
+# 螺丝刀抓取与放置
+
+比赛顺序是 point3 抓取螺丝刀 → **保持夹持并以已验证的携带姿态导航** → point4 放入篮子。不能在 point3 一次完成抓放，也不能在未证实持物的情况下执行 point4 放置。
+
+## 工具调用
+
+```json
+{"phase":"pick","target_object":"screwdriver","dry_run":"none","max_attempts":2}
+```
+
+到 point4 后另起一次调用：
+
+```json
+{"phase":"place","target_object":"screwdriver","dry_run":"none"}
+```
+
+`phase=full` 保留旧版单站抓放流程，只用于实验；正式巡检必须用 pick/place 分站。`dry_run=detect` 会移动到检测姿态、拍照并调用 VLM，但不抓取；`dry_run=arm` 会尝试抓取并停在抓取处，不可用于巡检。无论 `dry_run` 名称如何，检测姿态运动是真实机械臂动作。
+
+`dry_run=trial` 是有人监护时的一次性实物试抓：重新拍照和深度定位，要求 VLM 抓点位于单个螺丝刀目标框的手柄上部，并对接近、抓取、8 cm 上提位置全部做逆解预检；随后接近、闭爪、分两步上提并拍照让 VLM 复核。此模式最多尝试一次，不需要把正式抓取和携带姿态校准开关改为 true，也不产生 point4 所需的持物记录。成功或失败时机械臂都停在试验结束位置、夹爪保持当前状态；现场人员按结果接管。它只验证当前摆放下能否试抓，不表示已具备带物导航条件。
+
+pick 流程：检查桥接与校准 → 张爪、到检测姿态、拍 RGB+深度 → VLM 选螺丝刀手柄抓点 → 深度/手眼/FK 算 3D → 锁腕姿态接近、抓取 → 拍照复核 → 提起 → 到已验证携带姿态 → 记录 `/tmp/object_carry_state.json` → 返回 `picked=true`，夹爪保持闭合。
+
+place 流程：检查桥接、篮子位姿校准和 20 分钟内同一目标的 pick 记录 → 到篮子上方及放置位 → 张爪 → **立即清除持物记录** → 拍照复核；只有 VLM 确认在篮内才返回 `placed=true`。释放后视觉失败不盲目二次放置。
+
+## 当前校准门
+
+`~/object_config.yaml` 的 `task.grasp_calibration_verified`、`carry_pose_verified`、`basket_calibration_verified` 当前均为 `false`。现有 `basket_pose` 是旧实验的占位坐标，不能凭它在 point4 下放。打开各门前，应在实际站点分别核对相机深度、手眼标定、螺丝刀抓点、夹爪命令宽度、携带姿态的底盘净空、篮子相对底盘的 3D 位姿及完整运动轨迹。观察测试可先调用 `dry_run=detect`，但须有现场人员看护机械臂。
+
+VLM 只负责目标语义和图像像素点；深度与坐标计算由几何链完成。VLM 缺席、图像无目标、深度失效或桥接状态陈旧时，返回失败，不猜目标位置。`/detect-cola` 是仍沿用的兼容端点名，参数 `target_object=screwdriver` 才是目标类别；不可把旧文档中的可乐瓶盖参数视为螺丝刀标定值。
+
+## 任务三快速测试
+
+把螺丝刀放在腕部相机可见的目标区域后，在 20T 终端执行：
+
+```bash
+printf '%s\n' '{"phase":"pick","target_object":"screwdriver","dry_run":"detect","max_attempts":2}' | bash ~/.octos/skills/adora-nano-object-operate/main object_operate_loop
+cat /tmp/object_task_result.json
+```
+
+这一步真实移动机械臂到检测位并调用 VLM，但不夹取；照片保存在 `~/Pictures/object_results/object_latest.jpg`。只有确认螺丝刀手柄抓点、深度、手眼标定、夹持宽度和携带位姿均可用，并将 `grasp_calibration_verified` 与 `carry_pose_verified` 在 `~/object_config.yaml` 标为 true 后，下面的指令才会执行真实抓取：
+
+```bash
+printf '%s\n' '{"phase":"pick","target_object":"screwdriver","dry_run":"none","max_attempts":1}' | bash ~/.octos/skills/adora-nano-object-operate/main object_operate_loop
+```
+
+当前两个开关为 false，真实抓取指令会返回校准失败，不能靠修改提示词绕过。抓取成功后机械臂停在携带姿态并保留 `/tmp/object_carry_state.json`，才能导航去 point4。
+
+当前支架上的一次性实物试抓命令（螺丝刀须保持在已查看的支架位置，现场有人急停）：
+
+```bash
+printf '%s\n' '{"phase":"pick","target_object":"screwdriver","dry_run":"trial","max_attempts":1}' | bash ~/.octos/skills/adora-nano-object-operate/main object_operate_loop
+cat /tmp/object_task_result.json
+```
+
+结果写入 `/tmp/object_task_result.json` 和 `~/Pictures/object_results/`。巡检使用该结果确认 pick 成功，随后导航到 point4。任何失败都不让模型自行下发裸底盘速度或臂关节值。

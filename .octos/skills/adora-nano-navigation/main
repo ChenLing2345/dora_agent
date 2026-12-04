@@ -1,0 +1,233 @@
+#!/usr/bin/env bash
+# Octos tool adapter for the persistent ADORA NANO navigation dataflow.
+# stdin JSON -> existing octos-spec-bridge -> wait for this goal's terminal state
+# -> one structured Octos JSON result on stdout.
+set -uo pipefail
+
+TOOL="${1:-}"
+BRIDGE_URL="${ADORA_BRIDGE_URL:-http://127.0.0.1:8769}"
+CURL_BIN="${CURL_BIN:-curl}"
+PYTHON_BIN="${PYTHON_BIN:-/home/HwHiAiUser/.conda/envs/gosim/bin/python3}"
+NAVIGATION_STATUS_FILE="${NAVIGATION_STATUS_FILE:-/tmp/adora_navigation_status.json}"
+CLEARANCE_SCRIPT="${NAV_CLEARANCE_SCRIPT:-/home/HwHiAiUser/adora_nano_dora_navigation/apps/adora_nano_navigation/navigation_run_recorder.py}"
+POLL_INTERVAL_S="${NAV_POLL_INTERVAL_S:-0.5}"
+TIMEOUT_S="${NAV_TIMEOUT_S:-210}"
+VERB_PREFIX="vendor.adora.nano.navigation"
+
+emit() {
+  local success="$1"
+  local output="$2"
+  local detail="${3:-}"
+  [[ -n "$detail" ]] || detail='{}'
+  "$PYTHON_BIN" - "$success" "$output" "$detail" <<'PY'
+import json, sys
+try:
+    detail = json.loads(sys.argv[3])
+except Exception:
+    detail = {"state": "INVALID_RESULT", "raw": sys.argv[3]}
+print(json.dumps({
+    "output": sys.argv[2],
+    "success": sys.argv[1].lower() == "true",
+    "detail": detail,
+}, ensure_ascii=False, separators=(",", ":")))
+PY
+  exit 0
+}
+
+if [[ "$TOOL" != "navigate_to_waypoint" ]]; then
+  emit false "未知工具：$TOOL" '{"state":"INVALID_TOOL"}'
+fi
+
+PARAMS="$(cat)"
+[[ -n "$PARAMS" ]] || PARAMS='{}'
+WAYPOINT="$({ "$PYTHON_BIN" - "$PARAMS" <<'PY'
+import json, sys
+allowed = {"start", "point1", "point2", "point2_close", "point3", "point4"}
+try:
+    value = json.loads(sys.argv[1])
+    waypoint = value.get("waypoint") if isinstance(value, dict) else None
+except Exception:
+    waypoint = None
+if waypoint not in allowed:
+    raise SystemExit(2)
+print(waypoint)
+PY
+} 2>/dev/null)" || emit false "点位参数无效，只允许start、point1、point2、point2_close、point3或point4" '{"state":"INVALID_PARAMS"}'
+
+# Refuse a saved goal that the selected static map already marks as occupied
+# or unknown. Point4 has an oriented rectangular terminal exception when its
+# current map cell is free, its 0.30 m center floor holds, and the physical
+# footprint including a grid-cell radius is clear. Live lidar still guards it.
+CLEARANCE_REPORT="$("$PYTHON_BIN" "$CLEARANCE_SCRIPT" --current-clearance 2>/dev/null)" || \
+  emit false "无法检查当前地图与点位，请先核对地图和采点结果" '{"state":"MAP_CHECK_UNAVAILABLE"}'
+GATE_DETAIL="$({ "$PYTHON_BIN" - "$WAYPOINT" "$CLEARANCE_REPORT" <<'PY'
+import json, sys
+try:
+    name = sys.argv[1]
+    report = json.loads(sys.argv[2])
+    point = report["points"].get(name)
+    mode = "standard_circle"
+    if point is None:
+        state = "WAYPOINT_MISSING"
+    else:
+        standard = point.get("inside_0_4m_static_inflation") is False
+        distance = point.get("nearest_static_occupied_m")
+        point4_tight = (name == "point4" and isinstance(distance, (int, float))
+                        and distance >= 0.30
+                        and point.get("oriented_rectangle_clear") is True)
+        if point.get("map_cell") == "free" and (standard or point4_tight):
+            state = "WAYPOINT_READY"
+            if not standard:
+                mode = "point4_oriented_rectangle"
+        else:
+            state = "WAYPOINT_UNSAFE"
+    print(json.dumps({"state": state, "waypoint": name,
+                      "safety_mode": mode,
+                      "map_sha256": report.get("map_sha256"),
+                      "waypoints_sha256": report.get("waypoints_sha256"),
+                      "clearance": point}, ensure_ascii=False, separators=(",", ":")))
+except (KeyError, TypeError, ValueError):
+    raise SystemExit(2)
+PY
+} 2>/dev/null)" || emit false "地图点位检查结果无效" '{"state":"MAP_CHECK_INVALID"}'
+GATE_STATE="$({ "$PYTHON_BIN" - "$GATE_DETAIL" <<'PY'
+import json, sys
+print(json.loads(sys.argv[1])["state"])
+PY
+} 2>/dev/null)" || emit false "地图点位检查结果无效" '{"state":"MAP_CHECK_INVALID"}'
+if [[ "$GATE_STATE" != "WAYPOINT_READY" ]]; then
+  emit false "点位${WAYPOINT}未通过当前地图的静态安全检查，请重新采点并核对实时障碍" "$GATE_DETAIL"
+fi
+
+if ! "$CURL_BIN" -fsS -m 3 "$BRIDGE_URL/healthz" >/dev/null; then
+  emit false "导航Bridge不可用：$BRIDGE_URL" '{"state":"BRIDGE_UNAVAILABLE"}'
+fi
+
+status_call() {
+  "$CURL_BIN" -fsS -m 10 -X POST \
+    "$BRIDGE_URL/tools/$VERB_PREFIX.get_status" \
+    -H "Content-Type: application/json" -d '{"args":{}}'
+}
+
+# The installed dora-nav CLI currently returns a compact snapshot. Merge the
+# supervisor's full, fresh snapshot only when state and goal_id agree, so the
+# readiness gate can verify pose freshness without trusting a stale file.
+status_detail() {
+  "$PYTHON_BIN" - "$1" "$NAVIGATION_STATUS_FILE" <<'PY'
+import json, sys, time
+from pathlib import Path
+response = json.loads(sys.argv[1])
+nav = response["data"]["navigation"]
+if not isinstance(nav, dict):
+    raise SystemExit(2)
+try:
+    snapshot = json.loads(Path(sys.argv[2]).read_text(encoding="utf-8"))
+    raw = snapshot["navigation"]
+    age_ms = time.time() * 1000 - snapshot["received_unix_ms"]
+    if (0 <= age_ms < 2000 and isinstance(raw, dict)
+            and raw.get("state") == nav.get("state")
+            and raw.get("goal_id", "") == nav.get("goal_id", "")):
+        nav = {**nav, **raw}
+except (OSError, ValueError, KeyError, TypeError):
+    pass
+print(json.dumps(nav, ensure_ascii=False, separators=(",", ":")))
+PY
+}
+
+BASELINE_RESPONSE="$(status_call 2>/dev/null)" || \
+  emit false "无法读取导航初始状态" '{"state":"STATUS_UNAVAILABLE"}'
+BASELINE_GOAL_ID="$({ "$PYTHON_BIN" - "$BASELINE_RESPONSE" <<'PY'
+import json, sys
+try:
+    print(json.loads(sys.argv[1]).get("data", {}).get("navigation", {}).get("goal_id", ""))
+except Exception:
+    raise SystemExit(2)
+PY
+} 2>/dev/null)" || emit false "导航初始状态不是有效JSON" '{"state":"INVALID_STATUS"}'
+BASELINE_NAV_DETAIL="$(status_detail "$BASELINE_RESPONSE" 2>/dev/null)" || \
+  emit false "导航初始状态不是有效JSON" '{"state":"INVALID_STATUS"}'
+READY="$({ "$PYTHON_BIN" - "$BASELINE_NAV_DETAIL" <<'PY'
+import json, sys
+nav = json.loads(sys.argv[1])
+age = nav.get("pose_age_ms")
+ready = (nav.get("have_pose") is True and isinstance(age, (int, float))
+         and 0 <= age < 2000
+         and nav.get("state") in {"WAIT_GOAL", "REACHED", "BLOCKED", "TIMEOUT", "CANCELLED"}
+         and nav.get("localization_lost_count", 0) < 12)
+print("true" if ready else "false")
+PY
+} 2>/dev/null)" || emit false "导航初始状态不是有效JSON" '{"state":"INVALID_STATUS"}'
+if [[ "$READY" != "true" ]]; then
+  emit false "定位或导航状态未就绪，请在小车实际位置附近初始化定位" "$BASELINE_NAV_DETAIL"
+fi
+
+REQUEST_BODY="$({ "$PYTHON_BIN" - "$WAYPOINT" <<'PY'
+import json, sys
+print(json.dumps({"args": {"waypoint": sys.argv[1]}}, separators=(",", ":")))
+PY
+})"
+
+QUEUE_RESPONSE="$({ "$CURL_BIN" -fsS -m 20 -X POST \
+  "$BRIDGE_URL/tools/$VERB_PREFIX.go_to_named" \
+  -H "Content-Type: application/json" -d "$REQUEST_BODY"; } 2>/dev/null)" || \
+  emit false "点位${WAYPOINT}下发失败" '{"state":"QUEUE_FAILED"}'
+
+QUEUE_OK="$({ "$PYTHON_BIN" - "$QUEUE_RESPONSE" <<'PY'
+import json, sys
+try:
+    d = json.loads(sys.argv[1])
+    print("true" if d.get("ok") is True and d.get("code") == "QUEUED" else "false")
+except Exception:
+    print("false")
+PY
+})"
+if [[ "$QUEUE_OK" != "true" ]]; then
+  emit false "点位${WAYPOINT}未被导航系统接受" "$QUEUE_RESPONSE"
+fi
+
+START_SECONDS=$SECONDS
+TERMINAL_FAILURES=" BLOCKED TIMEOUT LOCALIZATION_LOST CANCELLED WAIT_TIMEOUT POSE_TIMEOUT FAILED "
+
+while true; do
+  STATUS_RESPONSE="$(status_call 2>/dev/null)" || \
+    emit false "导航过程中状态接口不可用" '{"state":"STATUS_UNAVAILABLE"}'
+  NAV_DETAIL="$(status_detail "$STATUS_RESPONSE" 2>/dev/null)" || \
+    emit false "导航状态不是有效JSON" '{"state":"INVALID_STATUS"}'
+  PARSED="$({ "$PYTHON_BIN" - "$NAV_DETAIL" <<'PY'
+import json, sys
+try:
+    nav = json.loads(sys.argv[1])
+    print("\t".join([
+        str(nav.get("state", "")),
+        str(nav.get("goal_id", "")),
+        str(nav.get("reason", "")),
+    ]))
+except Exception:
+    raise SystemExit(2)
+PY
+} 2>/dev/null)" || emit false "导航状态不是有效JSON" '{"state":"INVALID_STATUS"}'
+  IFS=$'\t' read -r STATE GOAL_ID REASON <<<"$PARSED"
+
+  # Ignore a terminal snapshot left by the previous goal. The new goal becomes
+  # authoritative only after the supervisor publishes a different, non-empty id.
+  if [[ -n "$GOAL_ID" && "$GOAL_ID" != "$BASELINE_GOAL_ID" ]]; then
+    if [[ "$STATE" == "REACHED" ]]; then
+      emit true "已到达${WAYPOINT}" "$NAV_DETAIL"
+    fi
+    if [[ "$TERMINAL_FAILURES" == *" $STATE "* ]]; then
+      FAILURE_MESSAGE="导航到${WAYPOINT}失败：${STATE}"
+      if [[ -n "$REASON" ]]; then
+        FAILURE_MESSAGE="${FAILURE_MESSAGE}（${REASON}）"
+      fi
+      emit false "$FAILURE_MESSAGE" "$NAV_DETAIL"
+    fi
+  fi
+
+  if (( SECONDS - START_SECONDS >= TIMEOUT_S )); then
+    "$CURL_BIN" -fsS -m 10 -X POST \
+      "$BRIDGE_URL/tools/$VERB_PREFIX.cancel" \
+      -H "Content-Type: application/json" -d '{"args":{}}' >/dev/null 2>&1 || true
+    emit false "导航到${WAYPOINT}等待超时，已请求取消" '{"state":"WAIT_TIMEOUT"}'
+  fi
+  sleep "$POLL_INTERVAL_S"
+done

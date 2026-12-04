@@ -1,0 +1,3 @@
+#!/usr/bin/env bash
+set -euo pipefail
+exec "${ADORA_HARNESS_PYTHON:-python3}" -m adora_harness.octos "$@"

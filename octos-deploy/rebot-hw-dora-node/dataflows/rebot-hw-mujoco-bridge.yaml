@@ -1,0 +1,112 @@
+# octos -> reBotArm B601-DM HARDWARE via dora-moveit2 + this hardware backend node.
+#
+# This is the SIM dataflow (octos-dora-bridge/dataflows/rebot-mujoco-bridge.yaml)
+# with exactly ONE structural change: the `mujoco_sim` + `gripper_merge` nodes are
+# replaced by a single `rebot_hw` node that drives the real motors. Everything else
+# — moveit_arm_node (SPEC), planner, ik_solver, trajectory_executor, bridge, skills,
+# the RobotConfig, the MuJoCo model used for IK — is IDENTICAL to sim.
+#
+#   sim:      mujoco_sim + gripper_merge   (control_input -> physics)
+#   hardware: rebot_hw                      (joint_commands + gripper_command -> motors)
+#
+# rebot_hw emits joint_positions in the SAME qpos layout as the sim (object slots
+# padded with zeros) so ARM_QPOS_START=7 and downstream indices are unchanged.
+#
+# ${DM2} = dora-moveit2 checkout. dora can't interpolate env in path:/args:, so the
+# live run uses a copy with paths resolved. dora CLI + python dora-rs both 0.2.x.
+
+nodes:
+  - id: rebot_hw
+    path: ./venv-python
+    args: -m rebot_hw_node.node
+    env:
+      ROBOT_BACKEND: b601dm           # b601dm (real motors) | loopback (dev, no hw)
+      ROBOT_MANIFEST: ./manifests/rebot-hw.json
+    inputs:
+      joint_commands: trajectory_executor/joint_commands
+      gripper_command: moveit_arm/gripper_command
+      tick: dora/timer/millis/20
+    outputs:
+      - joint_positions
+      - joint_velocities
+
+  - id: planning_scene
+    path: ./venv-python
+    args: ${DM2}/examples/move_group_demo/nodes/planning_scene.py
+    env: { ROBOT_CONFIG_MODULE: "move_group_demo.config.rebot" }
+    inputs:
+      robot_state: rebot_hw/joint_positions
+      scene_command: moveit_arm/scene_command
+      tick: dora/timer/millis/5000
+    outputs: [scene_update, command_result]
+
+  - id: planner
+    path: ./venv-python
+    args: ${DM2}/examples/move_group_demo/nodes/planner.py
+    env: { ROBOT_CONFIG_MODULE: "move_group_demo.config.rebot" }
+    inputs:
+      plan_request: moveit_arm/plan_request
+      scene_update: planning_scene/scene_update
+    outputs: [trajectory, plan_status]
+
+  - id: ik_solver
+    path: ./venv-python
+    args: ${DM2}/examples/move_group_demo/nodes/ik_solver.py
+    env: { ROBOT_CONFIG_MODULE: "move_group_demo.config.rebot", IK_SOLVER_TYPE: "de" }
+    inputs:
+      ik_request: moveit_arm/ik_request
+    outputs: [ik_solution, ik_status]
+
+  - id: trajectory_executor
+    path: ./venv-python
+    args: ${DM2}/examples/move_group_demo/nodes/trajectory_executor.py
+    env: { ROBOT_CONFIG_MODULE: "move_group_demo.config.rebot" }
+    inputs:
+      trajectory: planner/trajectory
+      cartesian_trajectory: moveit_arm/cartesian_trajectory
+      joint_positions: rebot_hw/joint_positions
+      tick: dora/timer/millis/50
+    outputs: [joint_commands, execution_status]
+
+  - id: moveit_arm
+    path: ./venv-python
+    args: -m moveit_arm_node
+    env:
+      ROBOT_ID: rebot-hw-001
+      ROBOT_CONFIG_MODULE: "move_group_demo.config.rebot"
+      GRIPPER_DRIVER: mujoco
+      HEARTBEAT_TIMEOUT_MS: "0"
+    inputs:
+      cmd_request: bridge/cmd_request
+      joint_positions: rebot_hw/joint_positions
+      plan_status: planner/plan_status
+      trajectory: planner/trajectory
+      execution_status: trajectory_executor/execution_status
+      ik_solution: ik_solver/ik_solution
+      ik_status: ik_solver/ik_status
+      command_result: planning_scene/command_result
+    outputs:
+      - cmd_response
+      - capabilities
+      - state
+      - safety_event
+      - plan_request
+      - ik_request
+      - scene_command
+      - cartesian_trajectory
+      - gripper_command
+
+  - id: bridge
+    path: ./venv-python
+    args: -m octos_spec_bridge
+    env:
+      ROBOT_ID: rebot-hw-001
+      HTTP_HOST: "127.0.0.1"
+      HTTP_PORT: "8768"
+      CMD_TIMEOUT_S: "60"
+    inputs:
+      cmd_response: moveit_arm/cmd_response
+      capabilities: moveit_arm/capabilities
+      state: moveit_arm/state
+      safety_event: moveit_arm/safety_event
+    outputs: [cmd_request]

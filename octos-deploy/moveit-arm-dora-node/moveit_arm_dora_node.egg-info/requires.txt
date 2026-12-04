@@ -1,0 +1,11 @@
+dora-rs<0.3,>=0.2.1
+pyarrow>=14
+httpx>=0.25
+
+[dev]
+pytest>=8
+ruff>=0.4
+mypy>=1.10
+
+[runtime]
+dora-moveit @ git+https://github.com/bobdingAI/dora-moveit2@master
